@@ -12,11 +12,30 @@ M.SEL_RADIUS = 8
 M.SEL_BOW    = 3
 M.SEL_PAD    = 2  -- horizontal expansion on each side (breathing room)
 
--- Magazine-style normalization: line 1 keeps its natural left edge (selection
--- start) and extends right to max_right; middle lines span min_x→max_right;
--- last line extends left to min_x and keeps its natural right edge (selection
--- end).  Eliminates ragged edges from hyphens and indent variation.
-function M.normalize_box_edges(boxes)
+-- Split the boxes of one selection into column runs.  Boxes arrive in reading
+-- order; inside one column the flow only goes down, so a box whose vertical
+-- centre lies above the top of the previous box means the text jumped to the
+-- top of the next column.  (Same-line boxes of ONE line, e.g. a line broken at
+-- a footnote mark, stay together: they are never "above" each other.)
+function M.split_columns(boxes)
+    local groups, cur, prev = {}, nil, nil
+    for _, b in ipairs(boxes) do
+        if not cur or (prev and b.y + b.h / 2 <= prev.y) then
+            cur = {}
+            groups[#groups + 1] = cur
+        end
+        cur[#cur + 1] = b
+        prev = b
+    end
+    return groups
+end
+
+-- Magazine-style normalization of ONE column run: line 1 keeps its natural
+-- left edge (selection start) and extends right to max_right; middle lines
+-- span min_x→max_right; last line extends left to min_x and keeps its natural
+-- right edge (selection end).  Eliminates ragged edges from hyphens and
+-- indent variation.
+local function normalize_run(boxes)
     if #boxes <= 1 then return boxes end
     local max_right, min_x = 0, math.huge
     for _, b in ipairs(boxes) do
@@ -31,6 +50,40 @@ function M.normalize_box_edges(boxes)
         result[i] = { x = nx, y = b.y, w = nr - nx, h = b.h }
     end
     return result
+end
+
+-- Normalise every column run on its own, so the shading of a multi-line
+-- selection never spreads over the neighbouring column.
+function M.normalize_box_edges(boxes)
+    local runs = M.split_columns(boxes)
+    if #runs <= 1 then return normalize_run(boxes) end
+    local result = {}
+    for _, run in ipairs(runs) do
+        for _, b in ipairs(normalize_run(run)) do result[#result + 1] = b end
+    end
+    return result
+end
+
+-- Normalised boxes plus the outer-corner flags of each one, computed per
+-- column run (each run is its own shape with its own first/last line).
+-- Returns an array of { x, y, w, h, tl, tr, bl, br }.
+function M.layout(boxes)
+    local out = {}
+    for _, run in ipairs(M.split_columns(boxes)) do
+        local norm = normalize_run(run)
+        local n = #norm
+        for i, b in ipairs(norm) do
+            local prev, nxt = norm[i - 1], norm[i + 1]
+            out[#out + 1] = {
+                x = b.x, y = b.y, w = b.w, h = b.h,
+                tl = (i == 1) or (prev.x         > b.x),
+                tr = (i == 1) or (prev.x + prev.w < b.x + b.w),
+                bl = (i == n) or (nxt.x          > b.x),
+                br = (i == n) or (nxt.x + nxt.w  < b.x + b.w),
+            }
+        end
+    end
+    return out
 end
 
 local function default_fill(bb, ax, ay, aw, ah)
@@ -76,18 +129,11 @@ function M.draw_shaped_box(bb, ox, oy, x, y, w, h, tl, tr, bl, br, fill_fn, bow_
 end
 
 -- Draw a multi-line sequence of boxes, computing which corners of each box are
--- genuine outer corners of the combined shape.
+-- genuine outer corners of the combined shape (per column run).
 function M.draw_boxes(bb, ox, oy, boxes, fill_fn)
-    boxes = M.normalize_box_edges(boxes)
-    local n = #boxes
-    for i, b in ipairs(boxes) do
-        local prev = boxes[i - 1]
-        local next = boxes[i + 1]
-        local tl = (i == 1) or (prev.x         > b.x        )
-        local tr = (i == 1) or (prev.x + prev.w < b.x + b.w )
-        local bl = (i == n) or (next.x         > b.x        )
-        local br = (i == n) or (next.x + next.w < b.x + b.w )
-        M.draw_shaped_box(bb, ox, oy, b.x - M.SEL_PAD, b.y, b.w + 2 * M.SEL_PAD, b.h, tl, tr, bl, br, fill_fn)
+    for _, b in ipairs(M.layout(boxes)) do
+        M.draw_shaped_box(bb, ox, oy, b.x - M.SEL_PAD, b.y, b.w + 2 * M.SEL_PAD, b.h,
+                          b.tl, b.tr, b.bl, b.br, fill_fn)
     end
 end
 

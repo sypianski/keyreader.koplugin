@@ -27,6 +27,16 @@ local DigitPick = require("digitpick")
 local HiliteList = require("hilitelist")
 local GlossToken = require("glosstoken")
 local DotsRect = require("visel.dotsrect")
+local FirstLetter = require("firstletter")
+local PageWords = require("pagewords")
+local BoxRefresh = require("boxrefresh")
+
+-- Flash search folds Latin diacritics to the base letter (typed "e" finds "é");
+-- Greek, Cyrillic, Arabic... match by the exact character (firstletter.lua).
+local FLASH_FOLD = true
+local function flash_match(text, buf)
+    return FirstLetter.prefix_match(text or "", buf, FLASH_FOLD)
+end
 
 local STATUS_FACE    = require("ui/font"):getFace("infofont", 14)
 local LABEL_FACE     = require("ui/font"):getFace("infofont", 12)
@@ -117,9 +127,11 @@ function ViselOverlay:init()
     self.is_rtl = rtl_langs[lang_base] or false
 
     local screen_h = Screen:getHeight()
-    local ok_w, words = pcall(WordSource.collect_words, self.doc, screen_h)
+    local ok_w, words, truncated = pcall(PageWords.collect, WordSource, self.doc, screen_h)
     local raw_words = (ok_w and words) or {}
     self.raw_words = raw_words
+    self.words_truncated = (ok_w and truncated) or false
+    self:_text_input_start()
 
     if self.mode == "sent" then
         local ok_s, sents = pcall(WordSource.collect_sentences_from_words, raw_words)
@@ -463,8 +475,8 @@ function ViselOverlay:_draw_status(bb, ox, oy)
             if self.flash_buf ~= "" then
                 txt = "FLASH \xC2\xB7 BS undo \xC2\xB7 Esc cancel"
             else
-                txt = ("FLASH \xC2\xB7 type to search %d words \xC2\xB7 Esc quit"):format(
-                    #self.raw_words)
+                txt = ("FLASH \xC2\xB7 type to search %d%s words \xC2\xB7 Esc quit"):format(
+                    #self.raw_words, self.words_truncated and "+" or "")
             end
         elseif self.word_walk then
             txt = "WALK \xC2\xB7 D dict \xC2\xB7 V vortuyo \xC2\xB7 E ai \xC2\xB7 F hl \xC2\xB7 Y cp \xC2\xB7 Esc quit"
@@ -753,8 +765,9 @@ end
 
 function ViselOverlay:_ww_snap_first()
     local screen_h = Screen:getHeight()
-    local ok_w, words = pcall(WordSource.collect_words, self.doc, screen_h)
+    local ok_w, words, truncated = pcall(PageWords.collect, WordSource, self.doc, screen_h)
     self.raw_words = (ok_w and words) or {}
+    self.words_truncated = (ok_w and truncated) or false
     self.items     = {}
     self.hl_items  = {}
     if #self.raw_words > 0 then
@@ -1039,7 +1052,7 @@ end
 function ViselOverlay:_extend_view()
     self.ui:handleEvent(Event:new("GotoViewRel", 1))
     local screen_h = Screen:getHeight()
-    local ok_w, words = pcall(WordSource.collect_words, self.doc, screen_h)
+    local ok_w, words, truncated = pcall(PageWords.collect, WordSource, self.doc, screen_h)
     local raw        = (ok_w and words) or {}
     local ok_s, sents = pcall(WordSource.collect_sentences_from_words, raw)
     local new_sents  = (ok_s and sents) or {}
@@ -1051,6 +1064,21 @@ function ViselOverlay:_extend_view()
             table.insert(self.items, s)
         end
     end
+    -- The page moved: every box measured on the previous page (sentence
+    -- labels, word-mode flash underlines, page-flash candidates, highlight
+    -- labels) is stale.  Re-measure the kept sentences for the page shown now
+    -- (those scrolled out lose their box, hence their label) and switch the
+    -- word list and the margin highlights to the new page.
+    pcall(BoxRefresh.refresh, self.doc, self.items, screen_h)
+    if ok_w and #raw > 0 then
+        self.raw_words = raw
+        self.words_truncated = truncated or false
+    end
+    self.flash_candidates = nil
+    self.flash_buf = ""
+    self.hl_items = {}
+    self.hl_cur   = 0
+    self:_collect_highlights()
 end
 
 function ViselOverlay:_nav_move(delta)
@@ -1133,9 +1161,10 @@ function ViselOverlay:_flash_char(ch)
     if not self.word_mode or not self.word_items then return end
     -- Absorb letters that continue the just-resolved word's text.
     if self._flash_grace then
-        local nx = self._flash_grace_len + 1
-        if self._flash_grace:sub(nx, nx) == ch then
-            self._flash_grace_len = nx
+        local nlen = FirstLetter.grace_step(
+            self._flash_grace, self._flash_grace_len, ch, FLASH_FOLD)
+        if nlen then
+            self._flash_grace_len = nlen
             return
         end
         self._flash_grace = nil
@@ -1144,7 +1173,7 @@ function ViselOverlay:_flash_char(ch)
     local new_buf    = self.flash_buf .. ch
     local candidates = {}
     for i, w in ipairs(self.word_items) do
-        if (w.text or ""):lower():sub(1, #new_buf) == new_buf then
+        if flash_match(w.text, new_buf) then
             table.insert(candidates, i)
         end
     end
@@ -1161,12 +1190,12 @@ function ViselOverlay:_flash_char(ch)
     self.flash_candidates = candidates
     if #candidates == 1 then
         local resolved_orig = self.word_items[candidates[1]].text or ""
-        local resolved_text = resolved_orig:lower()
+        local resolved_text = FirstLetter.norm(resolved_orig, FLASH_FOLD)
         self.word_head = candidates[1]; self.word_tail = candidates[1]
         self:_word_sync()
         self:_flash_clear()
         self._flash_grace     = resolved_text
-        self._flash_grace_len = #new_buf
+        self._flash_grace_len = #FirstLetter.norm(new_buf, FLASH_FOLD)
         self.resolved_word    = resolved_orig
     end
     self:_refresh()
@@ -1174,13 +1203,13 @@ end
 
 function ViselOverlay:_flash_back()
     if self.flash_buf == "" then return end
-    self.flash_buf = self.flash_buf:sub(1, -2)
+    self.flash_buf = FirstLetter.drop_last(self.flash_buf)
     if self.flash_buf == "" then
         self.flash_candidates = nil
     else
         local candidates = {}
         for i, w in ipairs(self.word_items or {}) do
-            if (w.text or ""):lower():sub(1, #self.flash_buf) == self.flash_buf then
+            if flash_match(w.text, self.flash_buf) then
                 table.insert(candidates, i)
             end
         end
@@ -1207,9 +1236,10 @@ function ViselOverlay:_flash_char_page(ch)
     if not self.raw_words then return end
     -- Absorb letters that continue the just-resolved word's text.
     if self._flash_grace then
-        local nx = self._flash_grace_len + 1
-        if self._flash_grace:sub(nx, nx) == ch then
-            self._flash_grace_len = nx
+        local nlen = FirstLetter.grace_step(
+            self._flash_grace, self._flash_grace_len, ch, FLASH_FOLD)
+        if nlen then
+            self._flash_grace_len = nlen
             return
         end
         self._flash_grace = nil
@@ -1218,7 +1248,7 @@ function ViselOverlay:_flash_char_page(ch)
     local new_buf    = self.flash_buf .. ch
     local candidates = {}
     for i, w in ipairs(self.raw_words) do
-        if (w.text or ""):lower():sub(1, #new_buf) == new_buf then
+        if flash_match(w.text, new_buf) then
             table.insert(candidates, i)
         end
     end
@@ -1237,17 +1267,17 @@ function ViselOverlay:_flash_char_page(ch)
     -- candidate has the same text; just take the first occurrence.
     local same_text = true
     if #candidates > 1 then
-        local first_text = (self.raw_words[candidates[1]].text or ""):lower()
+        local first_text = FirstLetter.norm(self.raw_words[candidates[1]].text, FLASH_FOLD)
         for k = 2, #candidates do
-            if (self.raw_words[candidates[k]].text or ""):lower() ~= first_text then
+            if FirstLetter.norm(self.raw_words[candidates[k]].text, FLASH_FOLD) ~= first_text then
                 same_text = false; break
             end
         end
     end
     if #candidates == 1 or same_text then
         local resolved_orig = self.raw_words[candidates[1]].text or ""
-        local resolved_text = resolved_orig:lower()
-        local resolved_len  = #new_buf
+        local resolved_text = FirstLetter.norm(resolved_orig, FLASH_FOLD)
+        local resolved_len  = #FirstLetter.norm(new_buf, FLASH_FOLD)
         self:_resolve_page_flash(candidates[1])
         self._flash_grace     = resolved_text
         self._flash_grace_len = resolved_len
@@ -1259,13 +1289,13 @@ end
 
 function ViselOverlay:_flash_back_page()
     if self.flash_buf == "" then return end
-    self.flash_buf = self.flash_buf:sub(1, -2)
+    self.flash_buf = FirstLetter.drop_last(self.flash_buf)
     if self.flash_buf == "" then
         self.flash_candidates = nil
     else
         local candidates = {}
         for i, w in ipairs(self.raw_words or {}) do
-            if (w.text or ""):lower():sub(1, #self.flash_buf) == self.flash_buf then
+            if flash_match(w.text, self.flash_buf) then
                 table.insert(candidates, i)
             end
         end
@@ -1720,6 +1750,28 @@ end
 -- Safety net for closes that bypass the controller (UIManager:close elsewhere).
 function ViselOverlay:onCloseWidget()
     pcall(function() self:_will_dismiss() end)
+    self:_text_input_stop()
+end
+
+-- Non-ASCII letters (ł, é, λ, ك ...) have no KOReader key name, so the key
+-- events of the controller never see them.  The SDL layer reports them as
+-- "TextInput" events once text input is started; the controller forwards
+-- those to the flash search (Visel:onTextInput).  Desktop/SDL only: on other
+-- devices nothing is started and nothing changes.
+function ViselOverlay:_text_input_start()
+    if self._text_input_on then return end
+    pcall(function()
+        if Device.isSDL and Device:isSDL() and Device.startTextInput then
+            Device:startTextInput()
+            self._text_input_on = true
+        end
+    end)
+end
+
+function ViselOverlay:_text_input_stop()
+    if not self._text_input_on then return end
+    self._text_input_on = false
+    pcall(function() Device:stopTextInput() end)
 end
 
 -- AI on the selection. The selection is the subject of the question; no other

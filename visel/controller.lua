@@ -42,6 +42,7 @@ local _              = require("gettext")
 local Pluginaro    = require("pluginaro")
 local ViselOverlay = require("visel.overlay")
 local TopGuard    = require("topguard")
+local FirstLetter = require("firstletter")
 
 local Visel = InputContainer:extend{
     name           = "keyreader_visel",
@@ -589,6 +590,39 @@ function Visel:_note_jump()
     ov:_focus_sent(nxt)
     ov:_refresh()
     return true
+end
+
+----------------------------------------------------------------------
+-- Non-ASCII flash letters (ł, é, λ, ك ...)
+-- KOReader has no key name for them, so they cannot be key_events.  The SDL
+-- layer reports them as TextInput events (the overlay starts text input);
+-- ASCII keeps going through the key events above, so only characters outside
+-- ASCII are taken here (no double handling).  Flash search only: page flash
+-- or word-mode flash; otherwise the event is left alone.
+----------------------------------------------------------------------
+
+function Visel:onTextInput(text)
+    local ov = self.active_overlay
+    if not ov or type(text) ~= "string" or not FirstLetter.has_non_ascii(text) then
+        return false
+    end
+    local fn
+    if ov.page_flash then
+        fn = "_flash_char_page"
+    elseif ov.word_mode and not ov.word_walk then
+        fn = "_flash_char"
+    else
+        return false
+    end
+    local used = false
+    for _, ch in ipairs(FirstLetter.chars(text)) do
+        if FirstLetter.has_non_ascii(ch) then
+            local ok, err = pcall(ov[fn], ov, ch)
+            if not ok then logger.warn("visel: flash TextInput failed:", err) end
+            used = true
+        end
+    end
+    return used
 end
 
 ----------------------------------------------------------------------

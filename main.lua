@@ -169,16 +169,11 @@ function Keyreader:onReaderReady()
                     table.insert(adj, b)
                 end
             end
-            local norm = shape.normalize_box_edges(adj)
-            local n    = #norm
-            for i, b in ipairs(norm) do
-                local prev = norm[i - 1]
-                local nxt  = norm[i + 1]
-                local tl = (i == 1) or (prev.x         > b.x        )
-                local tr = (i == 1) or (prev.x + prev.w < b.x + b.w )
-                local bl = (i == n) or (nxt.x          > b.x        )
-                local br = (i == n) or (nxt.x  + nxt.w  < b.x + b.w  )
-                shape.draw_shaped_box(bb, ox, oy, b.x, b.y, b.w, b.h, tl, tr, bl, br, fill_fn, 0)
+            -- layout() normalises and computes corner flags per column run,
+            -- so a highlight crossing into the next column does not shade it.
+            for _, b in ipairs(shape.layout(adj)) do
+                shape.draw_shaped_box(bb, ox, oy, b.x, b.y, b.w, b.h,
+                    b.tl, b.tr, b.bl, b.br, fill_fn, 0)
             end
             if note_box and v.highlight.note_mark then
                 orig_rect(v, bb, ox, oy, note_box, nil, color, true)
