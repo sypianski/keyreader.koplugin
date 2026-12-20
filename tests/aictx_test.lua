@@ -166,4 +166,26 @@ do
     assert(AiCtx.page_text(bad, raw, 600) == nil)
 end
 
+-- 13. context_text(): sentence when it reads, otherwise the guarded page text;
+--     never asks for a range ending in a word that straddles the page bottom
+do
+    local calls = {}
+    local doc = { getTextFromXPointers = function(_, a, b)
+        table.insert(calls, { a, b })
+        if a == "s0" then return "Just the sentence." end
+        return "page text"
+    end }
+    local raw = {
+        { xp0 = "a0", xp1 = "a1", sbox = { y = 10, h = 20 } },
+        { xp0 = "c0", xp1 = "c1", sbox = { y = 590, h = 20 } },  -- straddles 600
+    }
+    assert(AiCtx.context_text(doc, { xp0 = "s0", xp1 = "s1" }, raw, 600) == "Just the sentence.")
+    calls = {}
+    assert(AiCtx.context_text(doc, nil, raw, 600) == "page text")
+    assert(#calls == 1 and calls[1][1] == "a0" and calls[1][2] == "a1", "page fallback stops before the straddling word")
+    local failing = { getTextFromXPointers = function(_, a) if a == "s0" then error("boom") end return "page text" end }
+    assert(AiCtx.context_text(failing, { xp0 = "s0", xp1 = "s1" }, raw, 600) == "page text")
+    assert(AiCtx.context_text(doc, nil, {}, 600) == nil)
+end
+
 print("aictx_test: ok")

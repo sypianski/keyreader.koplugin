@@ -535,6 +535,17 @@ function AiCtx.page_text(doc, raw, screen_h)
     return nil
 end
 
+-- Context for the Vortuyo gloss lookup: the sentence that contains the word
+-- when its range is known, else the visible page (guarded, see page_text).
+-- `sent` = { xp0, xp1 } or nil.
+function AiCtx.context_text(doc, sent, raw, screen_h)
+    if doc and type(sent) == "table" and sent.xp0 and sent.xp1 then
+        local ok, c = pcall(function() return doc:getTextFromXPointers(sent.xp0, sent.xp1) end)
+        if ok and type(c) == "string" and c ~= "" then return c end
+    end
+    return AiCtx.page_text(doc, raw, screen_h)
+end
+
 ----------------------------------------------------------------------
 -- One-time notice
 ----------------------------------------------------------------------

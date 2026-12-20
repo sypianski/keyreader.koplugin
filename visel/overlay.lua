@@ -25,6 +25,7 @@ local WordSource = require("paginmapo")
 local shape     = require("visel.shape")
 local DigitPick = require("digitpick")
 local HiliteList = require("hilitelist")
+local GlossToken = require("glosstoken")
 
 local STATUS_FACE    = require("ui/font"):getFace("infofont", 14)
 local LABEL_FACE     = require("ui/font"):getFace("infofont", 12)
@@ -1141,6 +1142,7 @@ function ViselOverlay:_flash_char(ch)
         self.resolved_word       = nil  -- new flash → forget any prior resolution
         self.resolved_definition = nil
         self._vortuyo_token      = nil  -- navigating away commits the prior lookup
+        self:_gloss_reset()             -- ...and its late answer is ignored
     end
     self.flash_buf        = new_buf
     self.flash_candidates = candidates
@@ -1212,6 +1214,7 @@ function ViselOverlay:_flash_char_page(ch)
         self.resolved_word       = nil  -- new flash → forget any prior resolution
         self.resolved_definition = nil
         self._vortuyo_token      = nil  -- navigating away commits the prior lookup
+        self:_gloss_reset()             -- ...and its late answer is ignored
     end
     self.flash_buf        = new_buf
     self.flash_candidates = candidates
@@ -1490,7 +1493,7 @@ function ViselOverlay:onOvResolvedSpace() return self:_dismiss_resolved() end
 function ViselOverlay:_cancel_vortuyo()
     local token = self._vortuyo_token
     self._vortuyo_token = nil
-    self.resolved_loading = false
+    self:_gloss_reset()
     if not token then return end
     local vortuyo = self.ui and self.ui.vortpaf
     if vortuyo and vortuyo.cancelLookup then
@@ -1516,8 +1519,32 @@ function ViselOverlay:_loading_anim_tick()
     end
     self._loading_frame = ((self._loading_frame or 0) % 3) + 1
     pcall(function() self:_refresh() end)
-    local self_ref = self
-    UIManager:scheduleIn(0.35, function() self_ref:_loading_anim_tick() end)
+    -- One stable function, so it can be unscheduled when the overlay goes away.
+    if not self._loading_anim_fn then
+        local self_ref = self
+        self._loading_anim_fn = function() self_ref:_loading_anim_tick() end
+    end
+    UIManager:scheduleIn(0.35, self._loading_anim_fn)
+end
+
+-- Stop the waiting state and take the pending tick off UIManager's queue.
+function ViselOverlay:_stop_loading_anim()
+    self.resolved_loading = false
+    self._loading_anim_running = false
+    self._loading_frame = 0
+    if self._loading_anim_fn then UIManager:unschedule(self._loading_anim_fn) end
+end
+
+-- Forget every pending gloss lookup: its late answer is ignored (glosstoken.lua)
+-- and the waiting dots stop.
+function ViselOverlay:_gloss_reset()
+    GlossToken.invalidate(self)
+    self:_stop_loading_anim()
+end
+
+-- Identifies the current selection for GlossToken.check.
+function ViselOverlay:_sel_key()
+    return tostring(self.lo) .. "|" .. tostring(self.hi)
 end
 
 function ViselOverlay:_do_vortuyo()
@@ -1537,18 +1564,12 @@ function ViselOverlay:_do_vortuyo()
     do
         local sidx = self.sent_idx or self.head
         local sent = (self.items and sidx) and self.items[sidx] or nil
-        if sent and sent.xp0 and sent.xp1 then
-            local ok_c, c = pcall(function()
-                return self.doc:getTextFromXPointers(sent.xp0, sent.xp1)
-            end)
-            if ok_c and c and c ~= "" then context = c end
-        end
-        if not context and self.raw_words and #self.raw_words > 0 then
-            local rw = self.raw_words
-            local ok_p, p = pcall(function()
-                return self.doc:getTextFromXPointers(rw[1].xp0, rw[#rw].xp1)
-            end)
-            if ok_p and p and p ~= "" then context = p end
+        -- Falls back to the visible page through AiCtx.page_text, which stops
+        -- at the last word that is fully on screen (a word straddling the page
+        -- bottom has its end on the next page and can crash crengine natively).
+        local ok_a, AiCtx = pcall(require, "aictx")
+        if ok_a then
+            context = AiCtx.context_text(self.doc, sent, self.raw_words, Screen:getHeight())
         end
     end
     -- Only word/flash mode has the second-line slot for the definition.
@@ -1577,27 +1598,39 @@ function ViselOverlay:_do_vortuyo()
     pcall(function() self:_refresh() end)
     -- Per-lookup cancel/rollback record.  Escape calls _cancel_vortuyo,
     -- which flips token.cancelled and rolls back via vortuyo:cancelLookup.
-    local token = { cancelled = false }
+    local token = GlossToken.begin(self, self:_sel_key())
     self._vortuyo_token = token
     local self_ref = self
     local ok_call, call_err = pcall(function()
-        vortuyo:_vortpafLookup(word, function(gloss)
-            -- pcalled because the AI callback can fire from a scheduled
-            -- task long after the overlay was dismissed; mutating a stale
-            -- widget or calling _refresh on a closed UIManager must never
-            -- bring down the reader.
-            pcall(function()
-                self_ref.resolved_loading = false   -- stop the dots animation
+        -- A late answer for an older selection, a cancelled lookup or a closed
+        -- overlay is dropped by GlossToken.guard (glosstoken.lua).
+        local on_answer = GlossToken.guard(self_ref, token, function()
+            return self_ref:_sel_key()
+        end, {
+            current = function(gloss)
+                self_ref:_stop_loading_anim()       -- stop the dots animation
                 if gloss and gloss ~= "" then
                     -- The gloss itself is on the margin now (vortpaf draws it).
                     self_ref.resolved_definition = "\xE2\x9C\x93 saved"
                 end
                 self_ref:_refresh()
-            end)
+            end,
+            -- Same lookup, but the selection moved on: only stop waiting.
+            moved = function()
+                self_ref:_stop_loading_anim()
+                self_ref:_refresh()
+            end,
+        })
+        vortuyo:_vortpafLookup(word, function(gloss)
+            -- pcalled because the AI callback can fire from a scheduled
+            -- task long after the overlay was dismissed; mutating a stale
+            -- widget or calling _refresh on a closed UIManager must never
+            -- bring down the reader.
+            pcall(on_answer, gloss)
         end, xpointer, token, context)
     end)
     if not ok_call then
-        self.resolved_loading = false
+        self:_stop_loading_anim()
         require("logger").warn("[visel] vortuyo lookup raised: ", tostring(call_err))
     end
 end
@@ -1652,9 +1685,16 @@ end
 
 -- Called by the controller just before the overlay closes.
 function ViselOverlay:_will_dismiss()
-    -- Stop any in-flight loading animation so its timer doesn't keep
-    -- refreshing after the overlay is gone.
-    self.resolved_loading = false
+    -- Stop any in-flight loading animation (and unschedule its pending tick)
+    -- so it doesn't keep refreshing after the overlay is gone, and make a late
+    -- gloss answer a no-op.
+    GlossToken.close(self)
+    self:_stop_loading_anim()
+end
+
+-- Safety net for closes that bypass the controller (UIManager:close elsewhere).
+function ViselOverlay:onCloseWidget()
+    pcall(function() self:_will_dismiss() end)
 end
 
 -- AI on the selection. The selection is the subject of the question; no other

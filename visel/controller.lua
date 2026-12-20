@@ -41,7 +41,7 @@ local _              = require("gettext")
 
 local Pluginaro    = require("pluginaro")
 local ViselOverlay = require("visel.overlay")
-local HiliteList  = require("hilitelist")
+local TopGuard    = require("topguard")
 
 local Visel = InputContainer:extend{
     name           = "keyreader_visel",
@@ -83,11 +83,16 @@ function Visel:init()
     if self.ui and self.ui.active_widgets then
         table.insert(self.ui.active_widgets, 1, self)
     end
-    -- Stand down while a ConfirmBox (highlight delete) is open on top of the
-    -- overlay, so keys that fall through the dialog don't drive the overlay.
-    HiliteList.guard_handlers(self, function(me)
-        return me.active_overlay ~= nil and me.active_overlay.confirming == true
-    end)
+    -- Stand down while any other window (dictionary, AI answer, ConfirmBox,
+    -- note dialog, ...) sits above the overlay on UIManager's stack: keys the
+    -- top window does not consume fall through to the reader's active_widgets,
+    -- and must not also drive (or delete from) the selection underneath.
+    -- `confirming` is kept as a second, stack-independent reason.
+    TopGuard.guard_handlers(self, {
+        overlay  = function(me) return me.active_overlay end,
+        blocked  = function(me) return me.active_overlay.confirming == true end,
+        on_gone  = function(me) me:_close_overlay() end,
+    })
     -- Integration A (pluginaro): expose visel's selection controls so kopad
     -- can steer the overlay with the gamepad, gated by the opt-in toggle
     -- `visel.ext.kopad.gamepad_select` (call_provided checks it per event).
@@ -186,6 +191,17 @@ function Visel:_close_overlay()
         -- family overlay (hilite / kopad).
         Pluginaro.release_overlay(self.ui, "visel")
         UIManager:setDirty(self.ui, "ui")
+    end
+end
+
+-- Book is closing (Keyreader:onCloseDocument): drop the overlay with its
+-- scheduled work (loading dots, refreshes) and the overlay claim, so nothing
+-- keeps a reference to the document that is about to be closed. Idempotent.
+function Visel:shutdown()
+    local ok, err = pcall(self._close_overlay, self)
+    if not ok then
+        logger.warn("visel: shutdown failed:", err)
+        self.active_overlay = nil
     end
 end
 

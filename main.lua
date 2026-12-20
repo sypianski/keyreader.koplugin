@@ -346,6 +346,31 @@ function Keyreader:onShowCommandPalette()
     end
 end
 
+-- The book is closing: let the reader-only sub-controllers drop their
+-- overlays and scheduled UIManager tasks (loading-dots animation, refreshes)
+-- instead of leaving them referencing a closed document. Both events are
+-- handled because the reader closes through either path; shutdown() is
+-- idempotent. Never consume the event (return nil), other modules need it.
+function Keyreader:_shutdown_subs()
+    for _, name in ipairs({ "visel", "hilite", "wordsearch" }) do
+        local sub = self.subs and self.subs[name]
+        if sub and type(sub.shutdown) == "function" then
+            local ok, err = pcall(sub.shutdown, sub)
+            if not ok then
+                logger.warn("keyreader: " .. name .. " shutdown failed: " .. tostring(err))
+            end
+        end
+    end
+end
+
+function Keyreader:onCloseDocument()
+    self:_shutdown_subs()
+end
+
+function Keyreader:onCloseWidget()
+    self:_shutdown_subs()
+end
+
 function Keyreader:onDictButtonsReady(dict_popup, dict_buttons)
     if not dict_popup or dict_popup._keyreader_tab_hooked then return end
     dict_popup._keyreader_tab_hooked = true

@@ -30,6 +30,7 @@ local _              = require("gettext")
 local Pluginaro      = require("pluginaro")
 local DigitPick      = require("digitpick")
 local HiliteList     = require("hilitelist")
+local TopGuard       = require("topguard")
 local Screen         = Device.screen
 
 local STATUS_FACE = require("ui/font"):getFace("infofont", 14)
@@ -374,12 +375,17 @@ function Hilite:init()
     for d = 0, 9 do
         self.key_events["HiliteDigit" .. d] = { { tostring(d) } }
     end
-    -- Stand down while a ConfirmBox (delete) is open on top of the overlay.
-    -- The Hilite* digit handlers are assigned on the class below, so wrap
-    -- after they exist (they do: this runs at instantiation time).
-    HiliteList.guard_handlers(self, function(me)
-        return me.active_overlay ~= nil and me.active_overlay.confirming == true
-    end)
+    -- Stand down while any other window (the note dialog, the delete
+    -- ConfirmBox, an InfoMessage, ...) sits above the overlay on UIManager's
+    -- stack, so keys typed there never act on the highlight underneath.
+    -- `confirming` is kept as a second, stack-independent reason. The
+    -- Hilite* digit handlers are assigned on the class below, so wrap after
+    -- they exist (they do: this runs at instantiation time).
+    TopGuard.guard_handlers(self, {
+        overlay = function(me) return me.active_overlay end,
+        blocked = function(me) return me.active_overlay.confirming == true end,
+        on_gone = function(me) me:_close_overlay() end,
+    })
     if self.ui and self.ui.active_widgets then
         table.insert(self.ui.active_widgets, 1, self)
     end
@@ -430,6 +436,13 @@ function Hilite:onHiliteOpen()
     UIManager:show(ov)
     UIManager:setDirty("all", "ui")
     return true
+end
+
+-- Book is closing (Keyreader:onCloseDocument): drop the overlay and its claim.
+-- Idempotent.
+function Hilite:shutdown()
+    local ok = pcall(self._close_overlay, self)
+    if not ok then self.active_overlay = nil end
 end
 
 function Hilite:_close_overlay()

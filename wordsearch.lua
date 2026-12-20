@@ -474,11 +474,20 @@ function WordSearch:onShowWordSearch()
         return true
     end
 
-    UIManager:show(WordSearchWidget:new{
+    self._widget = WordSearchWidget:new{
         words = words,
         ui    = self.ui,
-    })
+    }
+    UIManager:show(self._widget)
     return true
+end
+
+-- Book is closing (Keyreader:onCloseDocument): don't leave the picker open
+-- over a document that is about to go away. Idempotent.
+function WordSearch:shutdown()
+    local w = self._widget
+    self._widget = nil
+    if w then pcall(UIManager.close, UIManager, w) end
 end
 
 function WordSearch:getMenuItems()
