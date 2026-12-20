@@ -86,11 +86,17 @@ function LLM.query(messages, opts)
         temperature = cfg.temperature or 0.7,
         stream      = false,
     })
+    -- Content-Length explicitly: without it luasocket (KOReader's pinned
+    -- lunarmodules/luasocket, http.lua adjustrequest) falls back to
+    -- Transfer-Encoding: chunked, which OpenRouter accepts but some
+    -- OpenAI-compatible servers and proxies (local llama.cpp front-ends,
+    -- simple reverse proxies) answer with 411/400 or an empty body.
     local headers = {
-        ["Content-Type"]  = "application/json",
-        ["Authorization"] = "Bearer " .. cfg.api_key,
-        ["HTTP-Referer"]  = "https://github.com/sypianski/koreader-konfig",
-        ["X-Title"]       = "koreader-konfig",
+        ["Content-Type"]   = "application/json",
+        ["Content-Length"] = tostring(#body),
+        ["Authorization"]  = "Bearer " .. cfg.api_key,
+        ["HTTP-Referer"]   = "https://github.com/sypianski/koreader-konfig",
+        ["X-Title"]        = "koreader-konfig",
     }
 
     local url = cfg.base_url or "https://openrouter.ai/api/v1/chat/completions"
