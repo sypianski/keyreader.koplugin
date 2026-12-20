@@ -2,8 +2,16 @@
 WordSearch — fuzzy picker for words visible on the current screen.
 
 Press D to open. All unique words from the current page are listed
-alphabetically. Type to fuzzy-filter, ↑/↓ to move the selection, Enter to look
-up the selected word in the KOReader dictionary, Esc/Back to close.
+alphabetically. Type to fuzzy-filter, ↑/↓ to move the selection.
+
+  Enter (or tap)        look the selected word up in the KOReader dictionary
+                        (ui.dictionary:onLookupWord). No network request.
+  Shift+Enter (or hold) ask the AI about the word. Only the word and the one
+                        sentence it appears in are sent (aictx.lua), never the
+                        page; the first use shows a notice with exactly that.
+  Esc/Back              close
+
+The footer of the dialog shows both actions.
 
 Right-column markers:
   ✗  — definitely not a dictionary headword (single char, pure digits, pure punct)
@@ -24,6 +32,7 @@ local InputText       = require("ui/widget/inputtext")
 local LineWidget      = require("ui/widget/linewidget")
 local Menu            = require("ui/widget/menu")
 local Size            = require("ui/size")
+local TextWidget      = require("ui/widget/textwidget")
 local UIManager       = require("ui/uimanager")
 local Utf8Proc        = require("ffi/utf8proc")
 local VerticalGroup   = require("ui/widget/verticalgroup")
@@ -33,6 +42,8 @@ local Screen          = Device.screen
 
 local WordSource = require("paginmapo")
 local Pluginaro  = require("pluginaro")
+local AiCtx      = require("aictx")
+local AiSettings = require("aisettings")
 
 local SELECTED_PREFIX   = "▶ "
 local UNSELECTED_PREFIX = "  "
@@ -170,7 +181,7 @@ function WordSearchWidget:init()
 
     local function on_enter()
         local item = self._filtered[self._selected]
-        if item then self:_lookup_ai(item) end
+        if item then self:_lookup_dict(item) end
     end
 
     self.input_widget = InputText:new{
@@ -194,7 +205,19 @@ function WordSearchWidget:init()
     local input_fc_h = input_h + 2 * Size.padding.default
     local line_h     = Screen:scaleBySize(1)
     local h          = math.floor(screen_h * 0.70)
-    local menu_h     = math.max(80, h - 2 * Size.border.window - input_fc_h - line_h)
+
+    -- Footer: says what Enter and the AI key do, so the AI request is never a surprise.
+    local hint_frame = FrameContainer:new{
+        bordersize = 0,
+        padding    = Size.padding.default,
+        TextWidget:new{
+            text      = _("Enter: dictionary  ·  Shift+Enter / hold: AI (word + its sentence)"),
+            face      = Font:getFace("smallinfofont"),
+            max_width = inner_w - 2 * Size.padding.default,
+        },
+    }
+    local hint_h = hint_frame:getSize().h
+    local menu_h = math.max(80, h - 2 * Size.border.window - input_fc_h - line_h - hint_h)
 
     local items_per_page = 10
     self._items_per_page = items_per_page
@@ -214,8 +237,13 @@ function WordSearchWidget:init()
         close_callback  = function() UIManager:close(self) end,
     }
 
+    -- Tap = dictionary, hold = AI (the same split as Enter / Shift+Enter).
     self.menu.onMenuChoice = function(_menu, item)
-        if item._word then self:_lookup_ai(item._word) end
+        if item._word then self:_lookup_dict(item._word) end
+    end
+    self.menu.onMenuHold = function(_menu, item)
+        if item and item._word then self:_lookup_ai(item._word) end
+        return true
     end
 
     local vgroup = VerticalGroup:new{
@@ -232,6 +260,7 @@ function WordSearchWidget:init()
             background = Blitbuffer.COLOR_DARK_GRAY,
         },
         self.menu,
+        hint_frame,
     }
 
     self.dialog_frame = FrameContainer:new{
@@ -256,6 +285,12 @@ function WordSearchWidget:init()
     -- direct key_events works on keyboard devices too.
     self.key_events.WordSearchUp   = { { "Up" } }
     self.key_events.WordSearchDown = { { "Down" } }
+    -- AI is a separate, explicit action. Plain letters belong to the filter,
+    -- and widget key_events run before InputText sees the key, so a modified
+    -- Enter is free (InputText would only use Shift+Enter for its own holdTextBox).
+    self.key_events.WordSearchAI = {
+        { "Shift", "Press" }, { "Shift", "Enter" }, { "Shift", "Return" },
+    }
 
     -- Show all words on open; typing filters.
     self:_filter("")
@@ -279,6 +314,12 @@ end
 
 function WordSearchWidget:onWordSearchDown()
     self:_moveSelection(1)
+    return true
+end
+
+function WordSearchWidget:onWordSearchAI()
+    local item = self._filtered[self._selected]
+    if item then self:_lookup_ai(item) end
     return true
 end
 
@@ -346,61 +387,52 @@ function WordSearchWidget:_moveSelection(delta)
     self:_render()
 end
 
+-- Enter / tap: the KOReader dictionary. Local only — no network request.
+function WordSearchWidget:_lookup_dict(w)
+    UIManager:close(self)
+    local ui = self.ui
+    local dict = ui and ui.dictionary
+    if not dict then
+        UIManager:show(InfoMessage:new{ text = _("Dictionary not available."), timeout = 2 })
+        return
+    end
+    -- Same call visel's X uses: word, is_sane = false (let KOReader clean it),
+    -- the word's screen box, and the reader highlight module.
+    dict:onLookupWord(w.text, false, w.sbox and { w.sbox } or nil, ui.highlight)
+end
+
+-- Shift+Enter / hold: AI, as an explicit action. What leaves the device is
+-- the word and the single sentence it sits in (aictx.sentence_with_word);
+-- the first use per device shows a notice saying so.
 function WordSearchWidget:_lookup_ai(w)
     UIManager:close(self)
     local ui = self.ui
-
-    -- Collect word-boundary xpointers for all visible page words.
-    -- Both endpoints come from the same CRengine word-navigation API so
-    -- getTextFromXPointers accepts them. Never mix with getXPointer() which
-    -- returns a scroll-marker xpointer of a different internal type.
     local doc = ui and ui.document
-    local passage = w.text
-    if doc and not doc.info.has_pages then
+
+    -- Only read locally; AiCtx cuts it down to one sentence before sending.
+    local function page_text()
+        if not doc or doc.info.has_pages then return nil end
         local sh = Screen:getHeight()
         local ok_raw, raw = pcall(WordSource.collect_words, doc, sh)
-        if ok_raw and raw and #raw > 0 then
-            -- A word whose sbox straddles the page boundary has xp1 pointing to
-            -- the next page. getTextFromXPointers with a cross-page xp1 causes a
-            -- native CRengine crash that pcall cannot catch. Walk backwards to the
-            -- last word fully on screen before using its xp1 as the range end.
-            local last = #raw
-            while last > 0 do
-                local s = raw[last].sbox
-                if s and s.y + s.h <= sh then break end
-                last = last - 1
-            end
-            if last > 0 then
-                local ok_p, p = pcall(function()
-                    return doc:getTextFromXPointers(raw[1].xp0, raw[last].xp1)
-                end)
-                if ok_p and p and p ~= "" then passage = p end
-            end
-        end
+        if not ok_raw then return nil end
+        return AiCtx.page_text(doc, raw, sh)
     end
 
     local assistant = ui and ui.assistant
     local lang = (assistant and assistant.ui_language) or "English"
-    local messages = {
-        {
-            role    = "system",
-            content = "You are a concise dictionary. Give the definition or translation of the word. No literary analysis, no thematic interpretation, no commentary on character or style.",
-        },
-        {
-            role    = "user",
-            content = 'Define "' .. w.text .. '" as used in the passage below. '
-                   .. 'Answer in ' .. lang .. '. '
-                   .. 'Definition first. Only add one short sentence of context if the word is used in an unusual or non-standard way — otherwise omit context entirely.'
-                   .. '\n\nPassage: ' .. passage,
-        },
-    }
 
-    -- Own transport when configured, assistant.koplugin as fallback (see lib/llm.lua).
-    require("llm").ask(ui, messages, {
-        title    = _("Dictionary (AI)"),
-        format   = function(ret) return "**" .. w.text .. "**\n\n" .. (ret or "") end,
-        err_msg  = _("AI assistant not available."),
-    })
+    AiCtx.gate(AiSettings, "word", AiSettings.show_notice, function()
+        -- Own transport when configured, assistant.koplugin as fallback (see lib/llm.lua).
+        AiCtx.ask_word(require("llm"), ui, {
+            word      = w.text,
+            page_text = page_text,
+            lang      = lang,
+            lower     = Utf8Proc.lowercase,
+            title     = _("Dictionary (AI)"),
+            format    = function(ret) return "**" .. w.text .. "**\n\n" .. (ret or "") end,
+            err_msg   = _("AI assistant not available."),
+        })
+    end)
 end
 
 function WordSearchWidget:onCloseWordSearch()
@@ -452,7 +484,7 @@ end
 function WordSearch:getMenuItems()
     return {
         {
-            text = _("Word search  [D]"),
+            text = _("Word search  [D]  (Enter: dictionary, Shift+Enter: AI)"),
             callback = function() self:onShowWordSearch() end,
         },
     }

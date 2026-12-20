@@ -1703,39 +1703,42 @@ function ViselOverlay:_will_dismiss()
     self.resolved_loading = false
 end
 
+-- AI on the selection. The selection is the subject of the question; no other
+-- page text leaves the device unless the user switched on "AI: send surrounding
+-- text" in the Visel menu, and then only a short, labelled, length-capped
+-- context (aictx.lua). The first use shows a notice saying what is sent.
 function ViselOverlay:_do_ai()
     local s = self:_sel()
     if not s then self:_msg("nothing selected"); return end
     local text = util.cleanupSelectedText(s.text)
     if text == "" then self:_msg("nothing selected"); return end
 
-    -- Use raw_words (word-boundary xpointers, already collected at overlay init)
-    -- to get the full visible page text.
-    local passage = s.text
-    local raw = self.raw_words
-    if raw and #raw > 0 then
-        local ok_p, p = pcall(function()
-            return self.doc:getTextFromXPointers(raw[1].xp0, raw[#raw].xp1)
-        end)
-        if ok_p and p and p ~= "" then passage = p end
+    local ok_mods, AiCtx, AiSettings = pcall(function()
+        return require("aictx"), require("aisettings")
+    end)
+    if not ok_mods then self:_msg("AI unavailable"); return end
+
+    local include_context = AiSettings.get("ai_context", false) == true
+    local doc, raw, ui = self.doc, self.raw_words, self.ui
+
+    -- Gathered only when the option is on (see AiCtx.ask_selection).
+    local function page_text()
+        return AiCtx.page_text(doc, raw, Screen:getHeight())
     end
 
-    local assistant = self.ui and self.ui.assistant
+    local assistant = ui and ui.assistant
     local lang = (assistant and assistant.ui_language) or "English"
-    local messages = {
-        {
-            role    = "system",
-            content = "You are a concise literary assistant. Be brief and direct. No headers, no bullet lists.",
-        },
-        {
-            role    = "user",
-            content = "Briefly explain this passage from the book. Note any difficult words or phrases. "
-                   .. "Answer in " .. lang .. ". 2-4 sentences.\n\nPassage:\n" .. passage,
-        },
-    }
 
-    -- Own transport when configured, assistant.koplugin as fallback (see lib/llm.lua).
-    require("llm").ask(self.ui, messages, { title = _("AI") })
+    AiCtx.gate(AiSettings, "selection", AiSettings.show_notice, function()
+        -- Own transport when configured, assistant.koplugin as fallback (see lib/llm.lua).
+        AiCtx.ask_selection(require("llm"), ui, {
+            selection       = text,
+            include_context = include_context,
+            page_text       = page_text,
+            lang            = lang,
+            title           = _("AI"),
+        })
+    end, include_context)
 end
 
 function ViselOverlay:_msg(text)

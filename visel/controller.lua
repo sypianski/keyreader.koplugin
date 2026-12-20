@@ -709,6 +709,24 @@ function Visel:getMenuItems()
                     separator = true,
                 },
                 {
+                    -- Off by default: with it off, the AI key sends only the selected text.
+                    text = _("AI: also send surrounding text (up to 600 characters)"),
+                    keep_menu_open = true,
+                    checked_func = function()
+                        local ok, AiSettings = pcall(require, "aisettings")
+                        return ok and AiSettings.get("ai_context", false) == true
+                    end,
+                    callback = function()
+                        local ok, AiSettings = pcall(require, "aisettings")
+                        if not ok then return end
+                        local on = AiSettings.get("ai_context", false) ~= true
+                        AiSettings.set("ai_context", on)
+                        -- Show the "what is sent" notice again, now that it changed.
+                        AiSettings.set("ai_notice_selection", false)
+                    end,
+                    separator = true,
+                },
+                {
                     text_func = function()
                         return self.label_style == "letters"
                             and _("Sentence labels: letters")

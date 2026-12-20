@@ -20,8 +20,8 @@ A [KOReader](https://github.com/koreader/koreader) plugin that turns an external
 |---|---|---|
 | **Key remap** | (always on) | Vim/Colemak-ish global shortcuts for paging, ToC, search, bookmarks, dictionary, AI assistant, book info, etc. |
 | **Command palette** | **O** | Fuzzy-search over the entire upper menu — every action one keystroke away |
-| **Word search** | **D** | Fuzzy picker over visible page words → dictionary lookup |
-| **Visel** | **Space** | Vim-style visual sentence/word selection on EPUB, with highlight / copy / dictionary / AI |
+| **Word search** | **D** | Fuzzy picker over visible page words → KOReader dictionary (**Enter**); AI is a separate key (**Shift+Enter**) |
+| **Visel** | **Space** | Vim-style visual sentence/word selection on EPUB, with highlight / copy / dictionary / AI (AI sends only the selection) |
 | **Menupage** | (always on) | `.`/`,` page-turn keys inside KOReader menus + a focus manicule on the active row |
 
 KOReader's UI is touch-first. On a desktop, laptop, or any device with a wired/Bluetooth keyboard, that means lifting your hands off the keys to mouse-click or tap menus. Keyreader makes the keyboard the primary interface — everything reachable through paging keys, fuzzy search, and visual selection without leaving the home row.
@@ -58,6 +58,18 @@ The plugin has five parts: key remap, command palette, word search, Visel and Me
 
 The built-in **H** crosshair selector (`StartHighlightIndicator`) is permanently disabled at load time.
 
+### Word search (after pressing D)
+
+| Key | Action |
+|---|---|
+| type | fuzzy-filter the words of the page |
+| **↑** / **↓** | move the selection |
+| **Enter** (or tap) | look the word up in the KOReader dictionary; no network request |
+| **Shift+Enter** (or hold) | ask the AI about the word; sends the word and the one sentence it appears in, nothing else |
+| **Esc** / **Back** | close |
+
+The footer of the dialog shows the two actions.
+
 ### Visel (after pressing Space)
 
 | Key | Action |
@@ -68,12 +80,21 @@ The built-in **H** crosshair selector (`StartHighlightIndicator`) is permanently
 | **Shift+→** / **Shift+←** | extend / trim selection |
 | **W** | toggle word mode (within selected sentence) |
 | **X** | dictionary lookup |
-| **Q** | AI assistant |
+| **E** | AI explanation of the selection (sends only the selection; see *AI and privacy*) |
 | **V** | Vortuyo / Vortpaf vocabulary lookup |
 | **Y** | copy to clipboard |
 | **G** | highlight |
 | **Shift+G** | highlight + note |
 | **Esc** | cancel |
+
+## AI and privacy
+
+Nothing is sent to an AI service except through the two explicit AI actions, and each tells you what it sends:
+
+- **Word search, Shift+Enter (or hold)** sends the word and the single sentence it appears in (at most 400 characters). The rest of the page stays on the device. **Enter** is the KOReader dictionary and never touches the network.
+- **Visel, E** sends the selected text (at most 4000 characters). Nothing else from the page is sent unless you switch on *Keyreader → Visel → AI: also send surrounding text (up to 600 characters)*; it is off by default. When on, up to 600 characters of neighbouring sentences go along, marked in the prompt as background that must not be explained.
+- The first time you use each AI action, a notice states what is sent and asks you to confirm. The choice is remembered in `settings/keyreader_ai.lua`. Switching the surrounding-text option on or off shows the notice again.
+- The AI service is the one configured for Keyreader (`llm_config.lua`) or, failing that, the assistant plugin.
 
 ## Technical notes
 
@@ -83,7 +104,8 @@ Five sub-controllers in one plugin entry, each independently install-able:
 
 - **keyremap** — `InputContainer` registered in `ui.active_widgets` so global shortcuts reach the reader even when sub-menus are on top
 - **palette** — fuzzy `Menu` over the recursively walked upper-menu tree
-- **wordsearch** — fuzzy `Menu` over `paginmapo.collect_words(doc, screen_h)` results
+- **wordsearch** — fuzzy `Menu` over `paginmapo.collect_words(doc, screen_h)` results; Enter → `ui.dictionary`, Shift+Enter → AI with one sentence
+- **aictx** — pure-Lua module (no KOReader requires) that decides what an AI request may contain: sentence around a word, capped surrounding text, the prompt messages, the first-use notice; covered by `tests/`
 - **visel** — `controller.lua` (input) + `overlay.lua` (paint) + `shape.lua` (rect helpers); shapes its highlight boxes from CRengine xpointers via `paginmapo`
 - **menupage** — runtime patches `Menu` / `TouchMenu` / `MenuItem` / `TouchMenuItem` to add `.`/`,` paging and a `☞` focus manicule with a thicker underline on the active row
 

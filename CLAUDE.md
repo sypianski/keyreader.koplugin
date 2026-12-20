@@ -12,7 +12,7 @@ The umbrella plugin bundles **five independent sub-controllers** under one Setti
 |---|---|---|
 | keyremap | `keyremap.lua` | Colemak global shortcuts (paging, ToC, search, AI, …) |
 | palette | `palette.lua` | Fuzzy command palette over the whole upper menu (key **O**) |
-| wordsearch | `wordsearch.lua` | Fuzzy picker over visible page words → dictionary (key **D**) |
+| wordsearch | `wordsearch.lua` | Fuzzy picker over visible page words (key **D**): Enter → KOReader dictionary, Shift+Enter / hold → AI with the word's sentence only |
 | visel | `visel/controller.lua` + `visel/overlay.lua` + `visel/shape.lua` | Vim-style visual sentence/word selection on EPUB (key **Space**) |
 | hilite | `hilite.lua` | Keyboard-driven picker over saved highlights (key **Z**) |
 | menupage | `menupage.lua` | `.`/`,` paging inside KOReader menus + focus manicule |
@@ -21,7 +21,7 @@ The umbrella plugin bundles **five independent sub-controllers** under one Setti
 
 ## No build / test / lint
 
-There is intentionally **no** build system, test suite, `.luacheckrc`, or CI. Changes are verified by running them inside KOReader. To test a change:
+There is intentionally **no** build system, test suite, `.luacheckrc`, or CI. Changes are verified by running them inside KOReader (the one exception: the pure-Lua `aictx.lua` has plain-Lua tests, `for f in tests/*_test.lua; do lua $f || exit 1; done`). To test a change:
 
 1. Copy (or symlink) the repo contents into a folder named `keyreader.koplugin/` inside KOReader's `plugins/` directory. The repo root maps directly to the plugin folder — root-level `.lua` files and `visel/` are the plugin payload.
    - Linux native: `~/.config/koreader/plugins/keyreader.koplugin/`
@@ -93,6 +93,8 @@ is a submodule checkout of the same repo used for deployment — pull there afte
 - **Colemak assumption:** letter bindings (`T A L K E J M U P H S B` …) presume a US-Colemak layout; layout-agnostic keys (`.` `,` Space, arrows) are the exception. QWERTY remap happens in `keyremap.lua:BINDINGS`. Adding/changing a global shortcut = edit that table (handlers are generated from it via `make_handler`).
 - **Fail-soft loading:** new sub-controllers should load through `safe_require` / `safe_new` and register in `active_widgets` themselves, matching the existing five.
 - **Visel split:** all key handling lives in `visel/controller.lua` (it's in `active_widgets`); `visel/overlay.lua` is display-only (paints, no `key_events`, not in `active_widgets`). Keep that separation. Shared box-shaping math is in `visel/shape.lua` and is reused by the saved-highlight monkey-patch so temporary and permanent highlights look identical.
+
+- **AI requests (privacy):** whatever leaves the device for an AI service is decided in `aictx.lua` (pure Lua, no KOReader requires, tested in `tests/`), never assembled ad hoc in a UI file. Word search: Enter = `ui.dictionary:onLookupWord` (no network), Shift+Enter / hold = AI with only the word and its sentence (`sentence_with_word`). Visel AI sends the selection only; surrounding text is the opt-in setting `ai_context` (default off, capped at `CONTEXT_LIMIT`, labelled as background). The first use per mode shows a notice (`AiCtx.gate`); flags live in `settings/keyreader_ai.lua` via `aisettings.lua`. New AI entry points must go through `aictx` and `gate`.
 
 ## License
 
