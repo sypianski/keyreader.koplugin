@@ -20,7 +20,8 @@ plugin; the pre-commit hook fails on drift.
 API:
   LLM.available()            -> bool     (true iff llm_config.lua has an api_key)
   LLM.config()               -> table|nil (resolved config, or nil)
-  LLM.query(messages, opts)  -> text, err (blocking POST; run inside NetworkMgr)
+  LLM.query(messages, opts)  -> text, err (blocking POST; run inside NetworkMgr,
+                                          LLM.ask runs it in a subprocess)
   LLM.url_allowed(url, cfg)  -> bool     (https always; http only on loopback/tailnet or with allow_http)
   LLM.show_result(ui, title, text)        (rich viewer if assistant present, else core TextViewer)
 ]]
@@ -177,7 +178,8 @@ local function T_failed(err)
     return _("AI request failed:") .. " " .. tostring(err or _("unknown error"))
 end
 
--- Query `messages`, showing the answer. Backend order:
+-- Query `messages`, showing the answer; never blocks the UI thread and can be
+-- cancelled while waiting. Backend order:
 --   1. our own transport (LLM.query) when llm_config.lua is present;
 --   2. assistant.koplugin's querier when our transport is NOT configured.
 -- When the configured own transport fails (bad key, limit, timeout, HTTP
@@ -254,14 +256,42 @@ function LLM.ask(ui, messages, opts)
 
     if LLM.available() then
         NetworkMgr:runWhenOnline(function()
-            -- Static "Looking up…" hint; force a repaint since LLM.query blocks.
-            local info = InfoMessage:new{ text = _("Looking up…") }
-            UIManager:show(info)
-            UIManager:forceRePaint()
-            local ret, err = LLM.query(messages, { title = title })
-            UIManager:close(info)
-            if err then return own_failed(err) end
-            LLM.show_result(ui, title, format(ret or ""))
+            local Trapper = require("ui/trapper")
+            Trapper:wrap(function()
+                -- The HTTP roundtrip runs in a forked child (TASK-15): the UI
+                -- loop keeps running, and a tap or key on the message cancels
+                -- — Trapper then SIGKILLs the child and collects it, and the
+                -- answer is dropped (completed == false). Same core pattern
+                -- as vortpaf_ai.lua queryViaSubprocess.
+                local info = InfoMessage:new{
+                    text = _("Looking up…") .. "\n" .. _("Tap or press a key to cancel."),
+                }
+                UIManager:show(info)
+                UIManager:forceRePaint()
+                local completed, ret, err = Trapper:dismissableRunInSubprocess(function()
+                    return LLM.query(messages, { title = title })
+                end, info)
+                if not completed then
+                    -- Either the user dismissed the message (it is gone), or
+                    -- the child could not be forked (message still up).
+                    if UIManager.isWidgetShown and UIManager:isWidgetShown(info) then
+                        info.dismiss_callback = nil
+                        UIManager:close(info)
+                        return own_failed(_("could not start the request"))
+                    end
+                    logger.info("llm.ask: cancelled by the user")
+                    return
+                end
+                -- InfoMessage calls dismiss_callback from onCloseWidget; drop
+                -- Trapper's callback first so our own close is not a "cancel".
+                info.dismiss_callback = nil
+                UIManager:close(info)
+                if ret == nil and err == nil then
+                    err = _("no answer from the request process")
+                end
+                if err then return own_failed(err) end
+                LLM.show_result(ui, title, format(ret or ""))
+            end)
         end)
         return
     end
