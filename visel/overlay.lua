@@ -26,6 +26,7 @@ local shape     = require("visel.shape")
 local DigitPick = require("digitpick")
 local HiliteList = require("hilitelist")
 local GlossToken = require("glosstoken")
+local DotsRect = require("visel.dotsrect")
 
 local STATUS_FACE    = require("ui/font"):getFace("infofont", 14)
 local LABEL_FACE     = require("ui/font"):getFace("infofont", 12)
@@ -650,6 +651,18 @@ function ViselOverlay:_draw_status(bb, ox, oy)
             local dww = dw:getSize().w
             dw:paintTo(bb, panel_right - dww, text_y)
             dw:free()
+            -- Remember where the dots live so the animation can refresh just
+            -- that rectangle (see _loading_anim_tick).
+            if not self._dots_w3 then
+                local probe3 = TextWidget:new{
+                    text="...", face=FLASH_BUF_FACE, bold=true,
+                    fgcolor=Blitbuffer.COLOR_BLACK,
+                }
+                self._dots_w3 = probe3:getSize().w
+                probe3:free()
+            end
+            self._loading_rect = Geom:new(DotsRect.compute(
+                ox, oy, bar_h, sec_h, panel_right, self._dots_w3, sw))
         elseif self.resolved_definition then
             local avail = math.max(panel_right - right_min, 24)
             local df = TextWidget:new{
@@ -1515,10 +1528,21 @@ function ViselOverlay:_loading_anim_tick()
     if not self.resolved_loading then
         self._loading_anim_running = false
         self._loading_frame = 0
+        self._loading_rect = nil
         return
     end
     self._loading_frame = ((self._loading_frame or 0) % 3) + 1
-    pcall(function() self:_refresh() end)
+    -- Only the dots change between frames: send just their rectangle to the
+    -- panel, in fast mode (no full-page flash on e-ink). "all" (not self)
+    -- still repaints every window into the buffer, because the overlay draws
+    -- with invertRect and must sit on a freshly painted page, never on its own
+    -- previous output. Before the first paint the rectangle is unknown: fall
+    -- back to the full refresh once.
+    if self._loading_rect then
+        pcall(function() UIManager:setDirty("all", "fast", self._loading_rect) end)
+    else
+        pcall(function() self:_refresh() end)
+    end
     -- One stable function, so it can be unscheduled when the overlay goes away.
     if not self._loading_anim_fn then
         local self_ref = self
@@ -1532,6 +1556,7 @@ function ViselOverlay:_stop_loading_anim()
     self.resolved_loading = false
     self._loading_anim_running = false
     self._loading_frame = 0
+    self._loading_rect = nil
     if self._loading_anim_fn then UIManager:unschedule(self._loading_anim_fn) end
 end
 

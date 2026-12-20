@@ -26,11 +26,12 @@ local VerticalSpan      = require("ui/widget/verticalspan")
 local InputContainer    = require("ui/widget/container/inputcontainer")
 local logger            = require("logger")
 local Pluginaro         = require("pluginaro")
+local PaletteCache      = require("palettecache")
+local FakeMenu          = require("fakemenu")
 local _                 = require("gettext")
 local T                 = require("ffi/util").template
 local Screen            = Device.screen
 
-local MAX_DEPTH         = 10
 local FAV_PREFIX        = "★ "
 local NOFAV_PREFIX      = ""
 local ENGLISH_WEIGHT    = 0.5    -- score multiplier for fallback English matches
@@ -147,86 +148,11 @@ local function score_item(tokens, target_translated, target_english)
 end
 
 ------------------------------------------------------------------
--- Walk the upper menu and flatten leaf items.
+-- Walk the upper menu and flatten leaf items (palettecache.lua; the result
+-- is cached per menu, see Palette:_get_items).
 ------------------------------------------------------------------
 
-local function safe_text(v)
-    local ok, text = pcall(function()
-        return v.text_func and v.text_func() or v.text
-    end)
-    if ok and type(text) == "string" and text ~= "" then return text end
-    return nil
-end
-
-local function is_enabled(v)
-    if v.enabled == false then return false end
-    if v.enabled_func then
-        local ok, en = pcall(v.enabled_func)
-        if ok and en == false then return false end
-    end
-    return true
-end
-
-local function get_sub_items(v)
-    if v.sub_item_table then return v.sub_item_table end
-    if v.sub_item_table_func then
-        local ok, t = pcall(v.sub_item_table_func)
-        if ok then return t end
-    end
-end
-
-local function get_checked_prefix(v)
-    if v.checked_func then
-        local ok, c = pcall(v.checked_func)
-        if ok and c then return "☑  " end
-        if ok then return "☐  " end
-    elseif v.checked then
-        return "☑  "
-    end
-    return ""
-end
-
-local function collect(item_table, path_prefix, breadcrumb, en_breadcrumb, tab_label, reverse_tr, out, depth)
-    if not item_table or item_table.ignored_by_menu_search then return end
-    depth = depth + 1
-    if depth > MAX_DEPTH then return end
-    for i, v in ipairs(item_table) do
-        if type(v) == "table" and not v.ignored_by_menu_search then
-            local text = safe_text(v)
-            if text then
-                local path = path_prefix .. "." .. i
-                local en_text = reverse_tr[text] or text
-                local crumb = breadcrumb and (breadcrumb .. " › " .. text) or text
-                local en_crumb = en_breadcrumb and (en_breadcrumb .. " › " .. en_text) or en_text
-                local sub = get_sub_items(v)
-                -- Include leaf actions AND submenu containers: tap/Enter walks to
-                -- the position in the upper menu, which for a container means
-                -- opening it. Long-press on a leaf runs the callback directly.
-                if v.callback or sub then
-                    local label = get_checked_prefix(v) .. text
-                    if sub and not v.callback then label = label .. " ›" end
-                    table.insert(out, {
-                        _crumb = crumb,
-                        _en_crumb = en_crumb,
-                        _crumb_lc = Utf8Proc.lowercase(crumb),
-                        _en_crumb_lc = Utf8Proc.lowercase(en_crumb),
-                        _fav_key = en_crumb,  -- stable across UI language
-                        _enabled = is_enabled(v),
-                        _path = path,
-                        _action = v.callback,
-                        _label = label,
-                        _tab = tab_label,
-                    })
-                end
-                if sub then
-                    collect(sub, path, crumb, en_crumb, tab_label, reverse_tr, out, depth)
-                end
-            end
-        end
-    end
-end
-
-local function build_items(ui)
+local function build_items(ui, cache)
     local menu_mod = ui and ui.menu
     if not menu_mod then return nil, "no menu module" end
     if not menu_mod.tab_item_table then
@@ -238,22 +164,12 @@ local function build_items(ui)
     end
     local tabs = menu_mod.tab_item_table
     if not tabs then return nil, "menu is empty" end
-    local reverse_tr = get_reverse_translation()
-    local items = {}
-    for i = 1, #tabs do
-        local tab = tabs[i]
-        local label
-        if tab.text and tab.text ~= "" then
-            label = tab.text
-        elseif tab.icon then
-            -- extract filename stem: "res/icons/foo-bar.svg" -> "foo-bar"
-            local stem = tab.icon:match("([^/]+)$") or tab.icon
-            label = stem:match("^(.-)%.[^.]+$") or stem
-        end
-        label = label or tostring(i)
-        collect(tab, tostring(i), nil, nil, label, reverse_tr, items, 0)
+    local deps = { lower = Utf8Proc.lowercase, reverse_tr = get_reverse_translation() }
+    local ok, items = pcall(cache.get, cache, tabs, deps)
+    if not ok then
+        logger.warn("palette: flatten failed:", items)
+        return nil, "could not read menu"
     end
-    table.sort(items, function(a, b) return a._crumb < b._crumb end)
     return items
 end
 
@@ -361,6 +277,16 @@ function CommandPaletteWidget:init()
         show_parent = self,
         close_callback = function() UIManager:close(self) end,
     }
+
+    -- The flat item list is cached (palettecache.lua), so enabled/checked
+    -- state and dynamic labels are re-read here, only for the rows of the
+    -- page about to be drawn (Menu:updateItems runs on every page turn too).
+    local menu_update_items = self.menu.updateItems
+    self.menu.updateItems = function(menu, ...)
+        PaletteCache.refresh_page(menu.item_table, menu.page, menu.perpage,
+            function(row, it) self:_decorate_row(row, it) end)
+        return menu_update_items(menu, ...)
+    end
 
     -- Tap an item -> if it's a starred action, run it; otherwise walk to
     -- its position in the upper menu (also handles submenu containers).
@@ -473,8 +399,8 @@ function CommandPaletteWidget:_render()
     for i, it in ipairs(self._filtered) do
         local d = {}
         for k, v in pairs(it) do d[k] = v end
-        local fav = self._favs:contains(it._fav_key) and FAV_PREFIX or NOFAV_PREFIX
-        d.text = fav .. it._label
+        d._src = it  -- cached item behind this row (state refresh)
+        self:_decorate_row(d, it)
         d.mandatory = it._tab
         if i == self._selected_idx then
             d.bold = true
@@ -491,6 +417,14 @@ function CommandPaletteWidget:_render()
     end
     self.menu:switchItemTable(nil, display, self._selected_idx, nil, subtitle)
     UIManager:setDirty(self.menu, "ui")
+end
+
+-- Row text from the (possibly just refreshed) cached item.
+function CommandPaletteWidget:_decorate_row(row, it)
+    local fav = self._favs:contains(it._fav_key) and FAV_PREFIX or NOFAV_PREFIX
+    row.text = fav .. it._label
+    row._label = it._label
+    row._enabled = it._enabled
 end
 
 function CommandPaletteWidget:_moveSelection(delta)
@@ -567,18 +501,24 @@ end
 
 function CommandPaletteWidget:_runAction(item)
     if not item then return end
-    -- Submenu container with no direct action: fall back to walking.
+    -- Rows are copies of the cached item; act on the cached one.
+    item = item._src or item
+    -- Submenu container (or an item that needs the live menu): walk.
     if not item._action then
         if item._path then walk_to(self.ui, item._path) end
         return
     end
+    -- The cached enabled flag may be stale: ask the item again.
+    PaletteCache.refresh_item(item)
     if not item._enabled then
         UIManager:show(InfoMessage:new{
             text = T(_("'%1' is currently disabled."), item._crumb),
         })
         return
     end
-    local ok, err = pcall(item._action)
+    -- Callbacks have the signature callback(touchmenu_instance); there is no
+    -- live TouchMenu here, so they get a stand-in with no-op methods.
+    local ok, err = FakeMenu.run(item._v)
     if not ok then
         logger.warn("palette: action failed:", err)
         UIManager:show(InfoMessage:new{
@@ -619,7 +559,8 @@ function Palette:onShowCommandPalette()
             or Pluginaro.input_is_active() then return false end
     if not (self.ui and self.ui.menu) then return false end
 
-    local items, err = build_items(self.ui)
+    self._cache = self._cache or PaletteCache.new()
+    local items, err = build_items(self.ui, self._cache)
     if not items or #items == 0 then
         UIManager:show(InfoMessage:new{
             text = T(_("Command palette unavailable: %1"), err or _("no items")),
