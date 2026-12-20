@@ -21,11 +21,12 @@ API:
   LLM.available()            -> bool     (true iff llm_config.lua has an api_key)
   LLM.config()               -> table|nil (resolved config, or nil)
   LLM.query(messages, opts)  -> text, err (blocking POST; run inside NetworkMgr)
+  LLM.url_allowed(url, cfg)  -> bool     (https always; http only on loopback/tailnet or with allow_http)
   LLM.show_result(ui, title, text)        (rich viewer if assistant present, else core TextViewer)
 ]]
 
 local http        = require("socket.http")
-local https       = require("ssl.https")
+require("ssl.https") -- loaded for its side effect: https support for socket.http
 local ltn12       = require("ltn12")
 local socket      = require("socket")
 local socketutil  = require("socketutil")
@@ -49,6 +50,24 @@ end
 
 function LLM.available()
     return LLM.config() ~= nil
+end
+
+-- The request carries a Bearer key and book text, so plain http is accepted only
+-- where the transport is already private: loopback, the tailnet (100.64.0.0/10,
+-- *.ts.net), or when the user opts in with `allow_http = true` in llm_config.lua.
+function LLM.url_allowed(url, cfg)
+    if type(url) ~= "string" then return false end
+    if url:sub(1, 8):lower() == "https://" then return true end
+    if url:sub(1, 7):lower() ~= "http://" then return false end
+    if type(cfg) == "table" and cfg.allow_http == true then return true end
+    local host = url:sub(8):match("^([^/:?#]+)")
+    if not host then return false end
+    host = host:lower()
+    if host == "localhost" or host:match("^127%.%d+%.%d+%.%d+$") then return true end
+    if host:match("%.ts%.net$") then return true end
+    local a, b = host:match("^(%d+)%.(%d+)%.%d+%.%d+$")
+    a, b = tonumber(a), tonumber(b)
+    return a == 100 and b ~= nil and b >= 64 and b <= 127
 end
 
 -- Blocking POST of an OpenAI/OpenRouter-shape chat completion. `messages` is the
@@ -75,22 +94,19 @@ function LLM.query(messages, opts)
     }
 
     local url = cfg.base_url or "https://openrouter.ai/api/v1/chat/completions"
+    if not LLM.url_allowed(url, cfg) then
+        logger.warn("llm.query: refusing plain-http base_url outside localhost/tailnet")
+        return nil, _("LLM endpoint must use https (set allow_http in llm_config.lua to override).")
+    end
 
     local sink = {}
     socketutil:set_timeout(opts.timeout or 20, opts.maxtime or 45)
-    -- `https.cert_verify` is a module-level flag on the shared ssl.https module,
-    -- so writing it leaks to every other plugin in the KOReader process. E-ink
-    -- devices often lack a fresh CA bundle, so we still need verification off for
-    -- THIS request — but scoped to it: save the previous value, override for the
-    -- blocking call, and restore on every exit path. Lua is single-threaded and
-    -- http.request blocks, so no other request runs in between; pcall guarantees
-    -- the flag is restored even if the request raises.
-    local is_https = url:sub(1, 8) == "https://"
-    local prev_cert_verify
-    if is_https then
-        prev_cert_verify = https.cert_verify
-        https.cert_verify = false
-    end
+    -- TLS: we do NOT touch certificate verification here. KOReader's patched
+    -- luasec verifies the peer (and its hostname) whenever a CA bundle is
+    -- found, and degrades by itself when the device has none. An earlier
+    -- version of this module forced `https.cert_verify = false` for the request,
+    -- which put the API key and the page text at the mercy of whoever ran the
+    -- Wi-Fi; never reintroduce that.
     local ok_req, code = pcall(function()
         return socket.skip(1, http.request{
             url     = url,
@@ -100,9 +116,6 @@ function LLM.query(messages, opts)
             sink    = ltn12.sink.table(sink),
         })
     end)
-    if is_https then
-        https.cert_verify = prev_cert_verify
-    end
     socketutil:reset_timeout()
     if not ok_req then
         logger.warn("llm.query: request raised", code)
