@@ -24,9 +24,20 @@ Monkey-patches:
   * Button.init                         — shrink ToC arrows
 
 install() is idempotent (per-class flags).
+
+Three of the look-and-feel changes can be switched off from the Keyreader menu
+(Menu appearance, see menuopts.lua), and the switches are read when drawing, so
+no restart is needed:
+  letter_hints   hint boxes, letter keys and the focus manicule in menus
+  toc_indicator  chapter-indicator override in the table of contents
+  filelist       left percentage column / no right column in the file list
+The patches stay installed (they replace class functions); each one asks
+MenuOpts.enabled() on every call and falls through to KOReader's own behaviour
+when its switch is off.  Rows already on screen update on the next redraw.
 ]]
 
 local logger          = require("logger")
+local MenuOpts        = require("menuopts")
 local Size            = require("ui/size")
 local Font            = require("ui/font")
 local Geom            = require("ui/geometry")
@@ -264,7 +275,9 @@ local function patch_menuitem_class(item)
     local orig_focus = cls.onFocus
     cls.onFocus = function(self)
         local r = orig_focus(self)
-        if self._underline_container then
+        -- With the letter hints switched off there is no manicule, so the
+        -- upstream focus underline is the only focus cue: keep it.
+        if self._underline_container and MenuOpts.enabled("letter_hints") then
             self._underline_container.color = self.line_color or Blitbuffer.COLOR_WHITE
         end
         self._kr_focused = true
@@ -321,7 +334,7 @@ local function patch_touchmenuitem_class(item)
         -- draw a black underline below the row. Revert it to the
         -- inactive colour so no line shows — the manicule alone is
         -- the focus indicator (matching MenuItem behaviour above).
-        if self._underline_container then
+        if self._underline_container and MenuOpts.enabled("letter_hints") then
             self._underline_container.color = self.line_color
                                                 or Blitbuffer.COLOR_WHITE
         end
@@ -386,7 +399,11 @@ function M.install()
     -- local to menu.lua so we can't subclass it; building our own
     -- CenterContainer-wrapped circle keeps the row layout identical
     -- (the outer dimen matches the caller's reserved square).
+    local orig_get_shortcut_icon = Menu.getItemShortCutIcon
     Menu.getItemShortCutIcon = function(self, dimen, key, style)
+        if not MenuOpts.enabled("letter_hints") and orig_get_shortcut_icon then
+            return orig_get_shortcut_icon(self, dimen, key, style)
+        end
         return build_shortcut_box(dimen, key)
     end
 
@@ -495,6 +512,8 @@ function M.install()
     end
 
     Menu.onSelectByShortCut = function(self, _, keyevent)
+        -- Letter shortcuts off: do not consume the key (no invisible jumps).
+        if not MenuOpts.enabled("letter_hints") then return false end
         if not (self.item_shortcuts and self.item_group and self.layout and keyevent) then
             return true
         end
@@ -645,6 +664,7 @@ function M.install()
     -- iteration silently skips the row. Use pairs() so the lookup
     -- works on every tab, not just the first.
     local function jump_to_letter(self, letter)
+        if not MenuOpts.enabled("letter_hints") then return false end
         if not (self.item_group and self.layout) then return false end
         local target_idx
         for k, v in ipairs(Menu.item_shortcuts) do
@@ -680,6 +700,8 @@ function M.install()
         "U","V","W","X","Y","Z",
     }) do
         TouchMenu["onKRTouchShortCut_" .. letter] = function(self)
+            -- Off: report "not handled" so the key reaches keyremap etc.
+            if not MenuOpts.enabled("letter_hints") then return false end
             jump_to_letter(self, letter)
             return true
         end
@@ -706,7 +728,7 @@ function M.install()
         -- `line_width = self.item_frame:getSize().w`. Without that
         -- reset the next paint iterates 3 children but reads
         -- _offsets[3] = nil and crashes at horizontalgroup.lua:51.
-        if self.item_group then
+        if self.item_group and MenuOpts.enabled("letter_hints") then
             local idx = 0
             for _, child in ipairs(self.item_group) do
                 if child and child.item_frame and child.item_frame[1]
@@ -910,7 +932,10 @@ function M.install()
     -- visual clutter to the chapter list without earning their keep
     -- for keyboard navigation. Users who want them back can switch
     -- via Navi → Settings → Chapter indicator.
+    -- With the "toc_indicator" switch off (Keyreader menu -> Menu appearance)
+    -- the override is bypassed and the upstream page numbers come back.
     local function read_mode()
+        if not MenuOpts.enabled("toc_indicator") then return "page" end
         return G_reader_settings:readSetting("toc_items_mandatory_mode") or "hidden"
     end
 
@@ -1096,6 +1121,10 @@ function M.install()
     end
 
     local function apply_layout(item)
+        -- Switch off ("filelist"): leave this row as CoverBrowser built it and
+        -- tell the class patches below to stand down for it.
+        item._kr_layout_off = not MenuOpts.enabled("filelist")
+        if item._kr_layout_off then return end
         if not (item._underline_container and item.dimen) then return end
         local vg = item._underline_container[1]
         if not (vg and vg[2]) then return end
@@ -1155,6 +1184,7 @@ function M.install()
         cls.update = function(self, ...)
             local r = orig_update(self, ...)
             apply_layout(self)
+            if self._kr_layout_off then return r end
             -- Suppress the dogear "been opened" mark coverbrowser
             -- paints in the bottom-right corner (listmenu.lua:753
             -- gates on self.do_hint_opened). The progress percentage
@@ -1191,7 +1221,7 @@ function M.install()
             local orig_focus = cls.onFocus
             cls.onFocus = function(self)
                 local r = orig_focus(self)
-                if self._underline_container then
+                if self._underline_container and not self._kr_layout_off then
                     self._underline_container.color =
                         self.line_color or Blitbuffer.COLOR_WHITE
                 end
@@ -1218,6 +1248,7 @@ function M.install()
         if type(cls.paintTo) == "function" then
             local orig_paint = cls.paintTo
             cls.paintTo = function(self, bb, x, y)
+                if self._kr_layout_off then return orig_paint(self, bb, x, y) end
                 local saved_icon = self.shortcut_icon
                 self.shortcut_icon = nil
                 orig_paint(self, bb, x, y)

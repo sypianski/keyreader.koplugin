@@ -25,6 +25,10 @@ local UIManager       = require("ui/uimanager")
 local logger          = require("logger")
 local _               = require("gettext")
 local Pluginaro       = require("pluginaro")
+local KeyStrip        = require("keystrip")
+local SafeWrap        = require("safewrap")
+local MenuOrder       = require("menuorder")
+local MenuOpts        = require("menuopts")
 
 local Keyreader = WidgetContainer:extend{
     name        = "keyreader",
@@ -56,19 +60,6 @@ function Keyreader:init()
         self.subs.palette = Palette:new{ ui = self.ui }
     end
 
-    -- Disable the built-in crosshair text selector (H key).  ReaderHighlight
-    -- registers this on its own key_events, which UIManager processes before
-    -- active_widgets, so the only reliable suppression is to nil it at load time.
-    if self.ui and self.ui.highlight and self.ui.highlight.key_events then
-        self.ui.highlight.key_events.StartHighlightIndicator = nil
-    end
-
-    -- Disable built-in screenshot key binding (Print / F22 / F12).
-    -- ReaderScreenshot registers Screenshot on its own key_events; same pattern.
-    if self.ui and self.ui.screenshot and self.ui.screenshot.key_events then
-        self.ui.screenshot.key_events.Screenshot = nil
-    end
-
     -- Visel, Hilite and WordSearch are reader-only (CRengine rolling documents only).
     -- Skip in FileManager and PDF/MuPDF to avoid registering dead key handlers.
     -- Each :new{} is wrapped in pcall so a crash in one sub-controller doesn't
@@ -92,25 +83,30 @@ function Keyreader:init()
         end
     end
 
-    -- Suppress default Space → next page (reader rolling/paging) so Space
-    -- can be used as the combined selector key.
-    pcall(function()
-        local targets = { self.ui and self.ui.rolling, self.ui and self.ui.paging }
-        for _, widget in ipairs(targets) do
-            if widget and widget.key_events then
-                for _, combos in pairs(widget.key_events) do
-                    if type(combos) == "table" then
-                        for i = #combos, 1, -1 do
-                            local c = combos[i]
-                            if type(c) == "table" and #c == 1 and c[1] == " " then
-                                table.remove(combos, i)
-                            end
-                        end
-                    end
-                end
-            end
+    -- Built-in bindings that collide with keyreader: the H crosshair
+    -- selector, the screenshot key and Space -> next page / pan.  UIManager
+    -- hands an event to the top widget before it walks active_widgets, so
+    -- these can only be removed from the modules' own key_events.  KOReader
+    -- rebuilds key_events whenever a physical keyboard is (dis)connected
+    -- (registerKeyEvents / onPhysicalKeyboardConnected / onRegisterDPadEvents),
+    -- so keystrip strips again after every rebuild, not just once here.
+    -- Binding shapes, rebuild points and names (KeyPressShoot is the real
+    -- screenshot event; "Screenshot" is kept for older builds): see keystrip.lua.
+    local function strip(widget, opts)
+        if not widget then return end
+        local ok, err = pcall(KeyStrip.install, widget, opts)
+        if not ok then
+            logger.warn("keyreader: keystrip failed for " .. tostring(opts.label) .. ": " .. tostring(err))
         end
-    end)
+    end
+    local ui = self.ui
+    strip(ui and ui.highlight,  { events = { "StartHighlightIndicator" },
+                                  label = "highlight", log = logger })
+    strip(ui and ui.screenshot, { events = { "KeyPressShoot", "Screenshot" },
+                                  label = "screenshot", log = logger })
+    -- Space is keyreader's visel / selector key.
+    strip(ui and ui.rolling,    { keys = KeyStrip.SPACE_KEYS, label = "rolling", log = logger })
+    strip(ui and ui.paging,     { keys = KeyStrip.SPACE_KEYS, label = "paging",  log = logger })
 
     -- Register the umbrella plugin with the main menu. Sub-controllers expose
     -- their entries through getMenuItems() so everything lives under one
@@ -197,9 +193,22 @@ function Keyreader:onReaderReady()
 
     -- Replace drawXPointerSavedHighlight (rolling / EPUB) to render each
     -- annotation's boxes as a normalized span — matching visel's temporary
-    -- selection style.  Mirrors readerview.lua:drawXPointerSavedHighlight;
-    -- update if KOReader changes that function significantly.
-    function view:drawXPointerSavedHighlight(bb, x, y)
+    -- selection style.
+    --
+    -- This is a COPY of ReaderView:drawXPointerSavedHighlight, not a wrapper:
+    -- the stock function draws every box as a separate rectangle through
+    -- drawHighlightRect, so rounded joined spans cannot be had by wrapping it.
+    -- Copied from KOReader v2026.03 (frontend/apps/reader/modules/readerview.lua);
+    -- re-checked against master / v2026.07.1, where two lines differ and are
+    -- handled below: the end position is the 3rd return value of
+    -- getPosFromXPointer (rect bottom), and the colour comes from
+    -- ui.highlight:getHighlightColor().  Update when upstream changes this
+    -- function.
+    --
+    -- Safety net (safewrap): the copy runs inside pcall.  On the first error
+    -- one line is logged and the stock KOReader function takes over for good,
+    -- so a KOReader change cannot turn the paint path into an error loop.
+    local function draw_saved_highlights(self, bb, x, y)
         self.highlight.visible_boxes = {}
         local do_cache = self.view_mode == "page"
         local colorful
@@ -240,12 +249,16 @@ function Keyreader:onReaderReady()
                 if item.drawer then
                     local start_pos = self.document:getPosFromXPointer(item.pos0)
                     if start_pos > cur_view_bottom then break end
-                    local end_pos = self.document:getPosFromXPointer(item.pos1)
+                    local end_rets = { self.document:getPosFromXPointer(item.pos1) }
+                    local end_pos = end_rets[3] or end_rets[1]  -- master: rect bottom
                     if end_pos >= cur_view_top then
                         local boxes = self.document:getScreenBoxesFromPositions(item.pos0, item.pos1, true)
                         if boxes then
                             local drawer = item.drawer
-                            local color  = item.color and Blitbuffer.colorFromName(item.color)
+                            local hl     = self.ui.highlight
+                            local color  = item.color and (
+                                (hl and hl.getHighlightColor and hl:getHighlightColor(item.color))
+                                or Blitbuffer.colorFromName(item.color))
                             if not colorful and color and not Blitbuffer.isColor8(color) then
                                 colorful = true
                             end
@@ -278,22 +291,35 @@ function Keyreader:onReaderReady()
         end
         return colorful
     end
+
+    if not SafeWrap.install(view, "drawXPointerSavedHighlight", draw_saved_highlights,
+            { name = "ReaderView:drawXPointerSavedHighlight", log = logger }) then
+        -- No stock function to fall back to: leave the view untouched.
+        view._smooth_highlights_patched = nil
+        logger.warn("keyreader: ReaderView:drawXPointerSavedHighlight not found; saved highlights keep the stock style")
+    end
 end
 
 function Keyreader:addToMainMenu(menu_items)
     -- Collect everything into one "Keyreader" menu: operational entries
     -- from addToMainMenu and settings from getSettingsMenuItems.
-    local sub_items = {}
-    for _, sub in pairs(self.subs) do
-        if sub.getMenuItems then
-            local ok, items = pcall(sub.getMenuItems, sub)
-            if ok and items then
-                for _, item in ipairs(items) do
-                    table.insert(sub_items, item)
-                end
-            end
+    -- Fixed order (menuorder): the entries used to come from pairs() over
+    -- self.subs, so their order changed between runs.
+    local sub_items = MenuOrder.build_items(self.subs or {}, function(sub, name)
+        if not sub.getMenuItems then return nil end
+        local ok, items = pcall(sub.getMenuItems, sub)
+        if not ok then
+            logger.warn("keyreader: getMenuItems failed for " .. tostring(name) .. ": " .. tostring(items))
+            return nil
         end
-    end
+        return items
+    end)
+
+    -- Look-and-feel switches for menupage's patches (checked at draw time).
+    table.insert(sub_items, {
+        text = _("Menu appearance"),
+        sub_item_table = MenuOpts.default().menu_items(_),
+    })
 
     -- Merge extension rows for keyreader itself and visel (which has no own
     -- top-level menu entry). Visel rows are prefixed "visel: " so the user

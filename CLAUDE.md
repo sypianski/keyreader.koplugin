@@ -44,6 +44,8 @@ Understanding almost any change requires knowing how these sub-controllers actua
 - `main.lua:onDictButtonsReady` re-binds Tab/Shift+Tab on the dict popup's `button_table` (deferred a tick, because `DictButtonsReady` fires before `button_table` exists) so Tab cycles dictionaries.
 - `menupage.lua:install()` (idempotent, per-class flags) patches `Menu`, `TouchMenu`, `MenuItem`, `TouchMenuItem`, `Button` for `.`/`,` paging and the focus manicule.
 
+**Rebuilds and safety nets (pure modules, tested in `tests/`):** KOReader rebuilds `key_events` on `onPhysicalKeyboardConnected` / `onRegisterDPadEvents` / `registerKeyEvents`, and a Space binding is a nested group (`{ { { "RPgFwd", " " } } }`) — `keystrip.lua` strips by shape and re-strips after every rebuild (wrapped on the widget instance). `safewrap.lua` runs the copied saved-highlight painter in pcall and falls back to KOReader's original for good after the first error. `menuopts.lua` holds the three menupage switches (letter hints, ToC indicator override, file-list columns; Keyreader menu → Menu appearance), read at draw time; `menuorder.lua` fixes the order of the plugin's menu entries.
+
 **Input-guard convention:** handlers no-op (return `false`) when a text input is focused, so keystrokes flow through to editors/search bars. See `keyremap.lua:input_is_active` / `has_focused_input` — it walks the top window-stack widget looking for `focused == true` and a `charlist` buffer.
 
 **Menu aggregation:** sub-controllers expose entries via `getMenuItems()`; `main.lua:addToMainMenu` collects them into one "Keyreader" menu under Tools.
