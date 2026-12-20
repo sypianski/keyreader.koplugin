@@ -9,10 +9,10 @@ Navigate between them with ←/→ or Tab/Shift+Tab, then act.
 
 Keys (while the overlay is open):
   → / ←  Tab / S+Tab  next / previous highlight (wraps)
-  0-9                  jump to numbered highlight
+  0-9                  jump to numbered highlight (type the label as drawn: 01, 02, ...)
   Return / Enter       view note and text excerpt
   N                    edit note
-  D                    delete highlight
+  D                    delete highlight (asks for confirmation)
   Y                    copy text to clipboard
   Space / Esc / Back   close
 ]]
@@ -28,6 +28,8 @@ local UIManager      = require("ui/uimanager")
 local util           = require("util")
 local _              = require("gettext")
 local Pluginaro      = require("pluginaro")
+local DigitPick      = require("digitpick")
+local HiliteList     = require("hilitelist")
 local Screen         = Device.screen
 
 local STATUS_FACE = require("ui/font"):getFace("infofont", 14)
@@ -121,7 +123,7 @@ function HiliteOverlay:_draw_labels(bb, ox, oy)
         local sbox = item.sbox
         if sbox.y >= 0 and sbox.y < sh then
             local active = (i == self.cur)
-            local lbl = (#self.items > 9 and i < 10) and ("0"..i) or tostring(i)
+            local lbl = DigitPick.label(i, #self.items)
             local tw = TextWidget:new{
                 text    = lbl,
                 face    = LABEL_FACE,
@@ -219,21 +221,11 @@ end
 function HiliteOverlay:_num_input(digit)
     if #self.items == 0 then return end
     self.num_buf = self.num_buf .. digit
-    local n, total = tonumber(self.num_buf), #self.items
-    local matches, exact_only = 0, true
-    for i = 1, total do
-        local s = tostring(i)
-        if s:sub(1, #self.num_buf) == self.num_buf then
-            matches = matches + 1
-            if s ~= self.num_buf then exact_only = false end
-        end
-    end
-    if matches == 0 then
-        self.num_buf = ""
-    elseif matches == 1 or (n and n >= 1 and n <= total and exact_only) then
-        if n and n >= 1 and n <= total then self.cur = n end
-        self.num_buf = ""
-    end
+    -- Typed digits are matched against the labels exactly as drawn
+    -- (zero-padded to the list width), see digitpick.lua.
+    local status, n = DigitPick.match(self.num_buf, #self.items)
+    if status == "pick" then self.cur = n end
+    if status ~= "wait" then self.num_buf = "" end
     self:_refresh()
 end
 
@@ -278,28 +270,45 @@ function HiliteOverlay:_do_yank()
     end
 end
 
+-- Delete the current highlight after a confirmation (see HiliteList). The
+-- ConfirmBox sits on top of the overlay; `confirming` makes the Hilite key
+-- handlers stand down until it is answered.
 function HiliteOverlay:_do_delete(controller)
     local item = self:_cur_item()
     if not item then return end
-    -- Remove from the annotations array and notify the system.
-    local anns = self.ui.annotation and self.ui.annotation.annotations
-    if anns then
-        for i = #anns, 1, -1 do
-            if anns[i] == item.ann then table.remove(anns, i); break end
+    if self.confirming then return end
+    local function perform()
+        self.confirming = false
+        if not HiliteList.delete(self.ui, item.ann, function(name, args)
+            return Event:new(name, args)
+        end) then
+            UIManager:show(InfoMessage:new{ text = _("Could not delete the highlight"), timeout = 3 })
+            self:_refresh()
+            return
         end
-        pcall(function()
-            self.ui:handleEvent(Event:new("AnnotationsModified",
-                { item.ann, nb_highlights_added = -1 }))
-        end)
+        for i, it in ipairs(self.items) do
+            if it == item then table.remove(self.items, i); break end
+        end
+        if #self.items == 0 then
+            self.cur = 0
+            controller:_close_overlay()
+            return
+        end
+        if self.cur > #self.items then self.cur = #self.items end
+        self:_refresh()
     end
-    table.remove(self.items, self.cur)
-    if #self.items == 0 then
-        self.cur = 0
-        controller:_close_overlay()
+    if not HiliteList.needs_confirm(item.ann) then
+        perform()
         return
     end
-    if self.cur > #self.items then self.cur = #self.items end
-    self:_refresh()
+    local ConfirmBox = require("ui/widget/confirmbox")
+    self.confirming = true
+    UIManager:show(ConfirmBox:new{
+        text            = HiliteList.confirm_text(item.ann, _),
+        ok_text         = _("Delete"),
+        ok_callback     = perform,
+        cancel_callback = function() self.confirming = false end,
+    })
 end
 
 function HiliteOverlay:_do_note(controller)
@@ -323,11 +332,8 @@ function HiliteOverlay:_do_note(controller)
                 callback         = function()
                     local note = dlg:getInputText()
                     UIManager:close(dlg)
-                    ann.note = note
-                    pcall(function()
-                        ui:handleEvent(Event:new("AnnotationsModified",
-                            { ann, nb_highlights_added = 0,
-                              nb_notes_added = note ~= "" and 1 or -1 }))
+                    HiliteList.set_note(ui, ann, note, function(name, args)
+                        return Event:new(name, args)
                     end)
                     controller:_close_overlay()
                 end,
@@ -368,6 +374,12 @@ function Hilite:init()
     for d = 0, 9 do
         self.key_events["HiliteDigit" .. d] = { { tostring(d) } }
     end
+    -- Stand down while a ConfirmBox (delete) is open on top of the overlay.
+    -- The Hilite* digit handlers are assigned on the class below, so wrap
+    -- after they exist (they do: this runs at instantiation time).
+    HiliteList.guard_handlers(self, function(me)
+        return me.active_overlay ~= nil and me.active_overlay.confirming == true
+    end)
     if self.ui and self.ui.active_widgets then
         table.insert(self.ui.active_widgets, 1, self)
     end

@@ -23,6 +23,8 @@ local Screen         = Device.screen
 
 local WordSource = require("paginmapo")
 local shape     = require("visel.shape")
+local DigitPick = require("digitpick")
+local HiliteList = require("hilitelist")
 
 local STATUS_FACE    = require("ui/font"):getFace("infofont", 14)
 local LABEL_FACE     = require("ui/font"):getFace("infofont", 12)
@@ -329,7 +331,7 @@ function ViselOverlay:_draw_labels(bb, ox, oy)
                 -- to by label; reach them with arrows/Tab instead.
                 if lbl == "" then lbl = tostring(i) end
             else
-                lbl = (#self.items > 9 and i < 10) and ("0" .. i) or tostring(i)
+                lbl = DigitPick.label(i, #self.items)
             end
             table.insert(entries, {
                 idx = i, sbox = sbox, lbl = lbl,
@@ -391,7 +393,7 @@ function ViselOverlay:_draw_hl_labels(bb, ox, oy)
         local sbox = item.sbox
         if sbox.y >= 0 and sbox.y < sh then
             local active = (i == self.hl_cur)
-            local lbl = (#self.hl_items > 9 and i < 10) and ("0"..i) or tostring(i)
+            local lbl = DigitPick.label(i, #self.hl_items)
             local tw = TextWidget:new{
                 text    = lbl,
                 face    = LABEL_FACE,
@@ -432,7 +434,7 @@ function ViselOverlay:_draw_word_flash(bb, ox, oy)
             local ul_y = oy + sbox.y + sbox.h - 2
             bb:paintRect(ox + sbox.x, ul_y, sbox.w, 2, Blitbuffer.COLOR_BLACK)
             -- Black circle with white digit, centred on the underline
-            local lbl = (total > 9 and rank < 10) and ("0" .. rank) or tostring(rank)
+            local lbl = DigitPick.label(rank, total)
             local tw  = TextWidget:new{
                 text    = lbl,
                 face    = FLASH_NUM_FACE,
@@ -1292,25 +1294,22 @@ function ViselOverlay:_num_input(digit)
     if self.state ~= "picking" then return end
     if self.word_walk then return end
 
+    -- Labels are zero-padded to the list width (DigitPick.label); the typed
+    -- buffer is matched against exactly those strings (DigitPick.match).
+    -- Returns "pick", idx when the buffer selects an entry; the buffer is
+    -- cleared on anything but "wait".
+    local function feed(total)
+        self.num_buf = self.num_buf .. digit
+        local status, n = DigitPick.match(self.num_buf, total)
+        if status ~= "wait" then self.num_buf = "" end
+        return status, n
+    end
+
     if self.page_flash then
         if not self.flash_candidates or #self.flash_candidates == 0 then return end
-        self.num_buf = self.num_buf .. digit
-        local n     = tonumber(self.num_buf)
-        local total = #self.flash_candidates
-        local matches, exact_only = 0, true
-        for j = 1, total do
-            local s = tostring(j)
-            if s:sub(1, #self.num_buf) == self.num_buf then
-                matches = matches + 1
-                if s ~= self.num_buf then exact_only = false end
-            end
-        end
-        if matches == 0 then
-            self.num_buf = ""
-        elseif matches == 1 or (n and n >= 1 and n <= total and exact_only) then
-            if n and n >= 1 and n <= total then
-                self:_resolve_page_flash(self.flash_candidates[n])
-            end
+        local status, n = feed(#self.flash_candidates)
+        if status == "pick" then
+            self:_resolve_page_flash(self.flash_candidates[n])
         end
         self:_refresh()
         return
@@ -1319,26 +1318,12 @@ function ViselOverlay:_num_input(digit)
     if self.word_mode then
         -- Only active when flash has narrowed down to multiple candidates.
         if not self.flash_candidates or #self.flash_candidates == 0 then return end
-        self.num_buf = self.num_buf .. digit
-        local n     = tonumber(self.num_buf)
-        local total = #self.flash_candidates
-        local matches, exact_only = 0, true
-        for j = 1, total do
-            local s = tostring(j)
-            if s:sub(1, #self.num_buf) == self.num_buf then
-                matches = matches + 1
-                if s ~= self.num_buf then exact_only = false end
-            end
-        end
-        if matches == 0 then
-            self.num_buf = ""
-        elseif matches == 1 or (n and n >= 1 and n <= total and exact_only) then
-            if n and n >= 1 and n <= total then
-                self.word_head = self.flash_candidates[n]
-                self.word_tail = self.word_head
-                self:_word_sync()
-                self:_flash_clear()
-            end
+        local status, n = feed(#self.flash_candidates)
+        if status == "pick" then
+            self.word_head = self.flash_candidates[n]
+            self.word_tail = self.word_head
+            self:_word_sync()
+            self:_flash_clear()
         end
         self:_refresh()
         return
@@ -1353,46 +1338,15 @@ function ViselOverlay:_num_input(digit)
             self:_refresh(); return
         end
         if #self.hl_items == 0 then return end
-        self.num_buf = self.num_buf .. digit
-        local n     = tonumber(self.num_buf)
-        local total = #self.hl_items
-        local matches, exact_only = 0, true
-        for j = 1, total do
-            local s = tostring(j)
-            if s:sub(1, #self.num_buf) == self.num_buf then
-                matches = matches + 1
-                if s ~= self.num_buf then exact_only = false end
-            end
-        end
-        if matches == 0 then
-            self.num_buf = ""
-        elseif matches == 1 or (n and n >= 1 and n <= total and exact_only) then
-            if n and n >= 1 and n <= total then
-                self:_focus_hl(n)
-            end
-            self.num_buf = ""
-        end
+        local status, n = feed(#self.hl_items)
+        if status == "pick" then self:_focus_hl(n) end
         self:_refresh()
         return
     end
-    self.num_buf = self.num_buf .. digit
-    local n     = tonumber(self.num_buf)
-    local total = #self.items
-    local matches, exact_only = 0, true
-    for i = 1, total do
-        local s = tostring(i)
-        if s:sub(1, #self.num_buf) == self.num_buf then
-            matches = matches + 1
-            if s ~= self.num_buf then exact_only = false end
-        end
-    end
-    if matches == 0 then
-        self.num_buf = ""
-    elseif matches == 1 or (n and n >= 1 and n <= total and exact_only) then
-        if n and n >= 1 and n <= total then
-            self.head = n; self.tail = n; self:_sync()
-        end
-        self.num_buf = ""
+
+    local status, n = feed(#self.items)
+    if status == "pick" then
+        self.head = n; self.tail = n; self:_sync()
     end
     self:_refresh()
 end
@@ -1454,9 +1408,9 @@ function ViselOverlay:_do_highlight_note()
                     if note == "" then return end
                     local a = ui.annotation.annotations[index]
                     if a then
-                        a.note = note
-                        ui:handleEvent(Event:new("AnnotationsModified",
-                            { a, nb_highlights_added = -1, nb_notes_added = 1 }))
+                        HiliteList.set_note(ui, a, note, function(name, args)
+                            return Event:new(name, args)
+                        end)
                     end
                 end,
             },
@@ -1792,11 +1746,8 @@ function ViselOverlay:_do_hl_note(controller)
                 callback         = function()
                     local note = dlg:getInputText()
                     UIManager:close(dlg)
-                    ann.note = note
-                    pcall(function()
-                        ui:handleEvent(Event:new("AnnotationsModified",
-                            { ann, nb_highlights_added = 0,
-                              nb_notes_added = note ~= "" and 1 or -1 }))
+                    HiliteList.set_note(ui, ann, note, function(name, args)
+                        return Event:new(name, args)
                     end)
                     controller:_close_overlay()
                 end,
@@ -1806,22 +1757,39 @@ function ViselOverlay:_do_hl_note(controller)
     UIManager:show(dlg)
 end
 
+-- Delete the focused highlight after a confirmation (see HiliteList). While
+-- the ConfirmBox is up, `confirming` makes the Visel key handlers stand down.
 function ViselOverlay:_do_hl_delete(controller)
     local item = self:_hl_item()
     if not item then return end
-    local anns = self.ui.annotation and self.ui.annotation.annotations
-    if anns then
-        for i = #anns, 1, -1 do
-            if anns[i] == item.ann then table.remove(anns, i); break end
+    if self.confirming then return end
+    local function perform()
+        self.confirming = false
+        if not HiliteList.delete(self.ui, item.ann, function(name, args)
+            return Event:new(name, args)
+        end) then
+            self:_msg("could not delete")
+            self:_refresh()
+            return
         end
-        pcall(function()
-            self.ui:handleEvent(Event:new("AnnotationsModified",
-                { item.ann, nb_highlights_added = -1 }))
-        end)
+        for i, it in ipairs(self.hl_items) do
+            if it == item then table.remove(self.hl_items, i); break end
+        end
+        self.hl_cur = 0
+        self:_refresh()
     end
-    table.remove(self.hl_items, self.hl_cur)
-    self.hl_cur = 0
-    self:_refresh()
+    if not HiliteList.needs_confirm(item.ann) then
+        perform()
+        return
+    end
+    local ConfirmBox = require("ui/widget/confirmbox")
+    self.confirming = true
+    UIManager:show(ConfirmBox:new{
+        text            = HiliteList.confirm_text(item.ann, _),
+        ok_text         = _("Delete"),
+        ok_callback     = perform,
+        cancel_callback = function() self.confirming = false end,
+    })
 end
 
 return ViselOverlay

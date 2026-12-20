@@ -41,6 +41,7 @@ local _              = require("gettext")
 
 local Pluginaro    = require("pluginaro")
 local ViselOverlay = require("visel.overlay")
+local HiliteList  = require("hilitelist")
 
 local Visel = InputContainer:extend{
     name           = "keyreader_visel",
@@ -82,6 +83,11 @@ function Visel:init()
     if self.ui and self.ui.active_widgets then
         table.insert(self.ui.active_widgets, 1, self)
     end
+    -- Stand down while a ConfirmBox (highlight delete) is open on top of the
+    -- overlay, so keys that fall through the dialog don't drive the overlay.
+    HiliteList.guard_handlers(self, function(me)
+        return me.active_overlay ~= nil and me.active_overlay.confirming == true
+    end)
     -- Integration A (pluginaro): expose visel's selection controls so kopad
     -- can steer the overlay with the gamepad, gated by the opt-in toggle
     -- `visel.ext.kopad.gamepad_select` (call_provided checks it per event).
