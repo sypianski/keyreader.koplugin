@@ -28,6 +28,7 @@ local UIManager      = require("ui/uimanager")
 local util           = require("util")
 local _              = require("gettext")
 local Pluginaro      = require("pluginaro")
+local logger         = require("logger")
 local DigitPick      = require("digitpick")
 local HiliteList     = require("hilitelist")
 local TopGuard       = require("topguard")
@@ -58,31 +59,15 @@ function HiliteOverlay:init()
     self:_collect()
 end
 
--- Collect highlights whose screen boxes intersect the current page.
+-- Collect highlights whose screen boxes intersect the current page
+-- (shared with visel's highlight focus, see HiliteList.collect).
 function HiliteOverlay:_collect()
     local anns = self.ui and self.ui.annotation and self.ui.annotation.annotations
     if not anns then return end
-    local sh = Screen:getHeight()
-    for _, ann in ipairs(anns) do
-        if ann.pos0 and ann.pos1 then
-            local ok, boxes = pcall(function()
-                return self.doc:getScreenBoxesFromPositions(ann.pos0, ann.pos1, true)
-            end)
-            if ok and boxes and #boxes > 0 then
-                local on_screen, min_y, sbox = false, math.huge, nil
-                for _, b in ipairs(boxes) do
-                    if b.y < sh and b.y + b.h > 0 then
-                        on_screen = true
-                        if b.y < min_y then min_y = b.y; sbox = b end
-                    end
-                end
-                if on_screen and sbox then
-                    table.insert(self.items, { ann = ann, boxes = boxes, sbox = sbox })
-                end
-            end
-        end
-    end
-    table.sort(self.items, function(a, b) return a.sbox.y < b.sbox.y end)
+    local doc = self.doc
+    self.items = HiliteList.collect(anns, function(ann)
+        return doc:getScreenBoxesFromPositions(ann.pos0, ann.pos1, true)
+    end, Screen:getHeight())
     self.cur = #self.items > 0 and 1 or 0
 end
 
@@ -241,19 +226,7 @@ end
 function HiliteOverlay:_do_view()
     local item = self:_cur_item()
     if not item then return end
-    local ann, parts = item.ann, {}
-    if ann.note and ann.note ~= "" then
-        table.insert(parts, "Note: " .. ann.note)
-    end
-    local txt = ann.text or ""
-    if txt ~= "" then
-        local excerpt = txt:sub(1, 300)
-        table.insert(parts, "Text: " .. (txt:len() > 300 and excerpt.."…" or excerpt))
-    end
-    if ann.datetime then table.insert(parts, "Added: " .. ann.datetime) end
-    UIManager:show(InfoMessage:new{
-        text = #parts > 0 and table.concat(parts, "\n\n") or "(no details)"
-    })
+    UIManager:show(InfoMessage:new{ text = HiliteList.details_text(item.ann) })
 end
 
 function HiliteOverlay:_do_yank()
@@ -287,9 +260,7 @@ function HiliteOverlay:_do_delete(controller)
             self:_refresh()
             return
         end
-        for i, it in ipairs(self.items) do
-            if it == item then table.remove(self.items, i); break end
-        end
+        HiliteList.remove_item(self.items, item)
         if #self.items == 0 then
             self.cur = 0
             controller:_close_overlay()
@@ -315,33 +286,10 @@ end
 function HiliteOverlay:_do_note(controller)
     local item = self:_cur_item()
     if not item then return end
-    local ann, ui = item.ann, self.ui
-    local InputDialog = require("ui/widget/inputdialog")
-    local dlg
-    dlg = InputDialog:new{
-        title = _("Edit note"),
-        input = ann.note or "",
-        buttons = {{
-            {
-                text     = _("Cancel"),
-                id       = "close",
-                callback = function() UIManager:close(dlg) end,
-            },
-            {
-                text             = _("Save"),
-                is_enter_default = true,
-                callback         = function()
-                    local note = dlg:getInputText()
-                    UIManager:close(dlg)
-                    HiliteList.set_note(ui, ann, note, function(name, args)
-                        return Event:new(name, args)
-                    end)
-                    controller:_close_overlay()
-                end,
-            },
-        }},
-    }
-    UIManager:show(dlg)
+    HiliteList.edit_note_dialog(self.ui, item.ann, {
+        new_event = function(name, args) return Event:new(name, args) end,
+        on_saved  = function() controller:_close_overlay() end,
+    })
 end
 
 ----------------------------------------------------------------------
@@ -428,6 +376,7 @@ function Hilite:onHiliteOpen()
         ui  = self.ui,
     })
     if not ok then
+        logger.warn("hilite: overlay init failed:", ov)
         UIManager:show(InfoMessage:new{ text = _("Hilite error: ") .. tostring(ov) })
         return true
     end
@@ -441,8 +390,11 @@ end
 -- Book is closing (Keyreader:onCloseDocument): drop the overlay and its claim.
 -- Idempotent.
 function Hilite:shutdown()
-    local ok = pcall(self._close_overlay, self)
-    if not ok then self.active_overlay = nil end
+    local ok, err = pcall(self._close_overlay, self)
+    if not ok then
+        logger.warn("hilite: shutdown failed:", err)
+        self.active_overlay = nil
+    end
 end
 
 function Hilite:_close_overlay()

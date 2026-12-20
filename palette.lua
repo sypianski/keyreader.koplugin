@@ -28,6 +28,7 @@ local logger            = require("logger")
 local Pluginaro         = require("pluginaro")
 local PaletteCache      = require("palettecache")
 local FakeMenu          = require("fakemenu")
+local Fuzzy             = require("fuzzy")
 local _                 = require("gettext")
 local T                 = require("ffi/util").template
 local Screen            = Device.screen
@@ -96,55 +97,10 @@ end
 -- in the middle; tight runs beat scattered ones.
 ------------------------------------------------------------------
 
-local function score_subseq(q, target)
-    local ti, qi = 1, 1
-    local tl, ql = #target, #q
-    local first, last = nil, 0
-    local consecutive, score = 0, 0
-    while qi <= ql and ti <= tl do
-        if target:byte(ti) == q:byte(qi) then
-            if not first then first = ti end
-            if ti == last + 1 then
-                consecutive = consecutive + 1
-                score = score + 4 + consecutive
-            else
-                consecutive = 1
-                score = score + 1
-            end
-            last = ti
-            qi = qi + 1
-        end
-        ti = ti + 1
-    end
-    if qi <= ql then return 0 end  -- not all query chars matched
-    if first == 1 then score = score + 8 end
-    score = score - (last - first - ql + 1)
-    return math.max(score, 1)
-end
-
-local function score_token(token, target)
-    if target == "" then return 0 end
-    local s = target:find(token, 1, true)
-    if s then
-        local bonus = s == 1 and 1500 or (1000 - math.min(s, 800))
-        return bonus + #token * 10
-    end
-    return score_subseq(token, target)
-end
-
+-- Implemented in fuzzy.lua (shared with wordsearch, covered by
+-- tests/fuzzy_test.lua).
 local function score_item(tokens, target_translated, target_english)
-    local total = 0
-    for _, t in ipairs(tokens) do
-        local s_tr = score_token(t, target_translated)
-        local s_en = 0
-        if target_english and target_english ~= target_translated then
-            s_en = math.floor(score_token(t, target_english) * ENGLISH_WEIGHT)
-        end
-        local s = math.max(s_tr, s_en)
-        if s == 0 then return 0 end  -- AND semantics: every token must match
-        total = total + s
-    end
-    return total
+    return Fuzzy.item(tokens, target_translated, target_english, ENGLISH_WEIGHT)
 end
 
 ------------------------------------------------------------------
@@ -608,6 +564,7 @@ function Palette:init()
     -- (this sub-controller sits in active_widgets, which Dispatcher's
     -- UIManager:sendEvent only reaches after the top widget's handleEvent).
     local ok, Dispatcher = pcall(require, "dispatcher")
+    if not ok then logger.warn("palette: dispatcher unavailable, no gesture action:", Dispatcher) end
     if ok and Dispatcher and Dispatcher.registerAction then
         Dispatcher:registerAction("show_command_palette", {
             category = "none",

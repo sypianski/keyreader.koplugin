@@ -46,4 +46,14 @@ function M.install(obj, name, replacement, opts)
     return true
 end
 
+-- Pass pcall's results through unchanged, logging the error first when the
+-- call failed:  local ok, v = SafeWrap.logged(logger, "visel: collect", pcall(f, x))
+-- `where` names the place in the log line. Same semantics as the bare pcall.
+function M.logged(log, where, ok, ...)
+    if not ok and log and log.warn then
+        log.warn("keyreader: " .. tostring(where) .. " failed: " .. tostring((...)))
+    end
+    return ok, ...
+end
+
 return M

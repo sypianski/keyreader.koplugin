@@ -14,7 +14,7 @@
 > [KoTheme](https://github.com/sypianski/kotheme.koplugin), rounded corners and thinner borders;
 > and others.
 
-A [KOReader](https://github.com/koreader/koreader) plugin that turns an external physical keyboard into a first-class input device. Five things in one plugin:
+A [KOReader](https://github.com/koreader/koreader) plugin that turns an external physical keyboard into a first-class input device. Six things in one plugin:
 
 | Feature | Default key | What it does |
 |---|---|---|
@@ -22,6 +22,7 @@ A [KOReader](https://github.com/koreader/koreader) plugin that turns an external
 | **Command palette** | **O** | Fuzzy-search over the entire upper menu — every action one keystroke away |
 | **Word search** | **D** | Fuzzy picker over visible page words → KOReader dictionary (**Enter**); AI is a separate key (**Shift+Enter**) |
 | **Visel** | **Space** | Vim-style visual sentence/word selection on EPUB, with highlight / copy / dictionary / AI (AI sends only the selection) |
+| **Hilite** | (menu) | Keyboard picker over the saved highlights on the page: view, edit note, delete, copy |
 | **Menupage** | (always on) | `.`/`,` page-turn keys inside KOReader menus + a focus manicule on the active row |
 
 KOReader's UI is touch-first. On a desktop, laptop, or any device with a wired/Bluetooth keyboard, that means lifting your hands off the keys to mouse-click or tap menus. Keyreader makes the keyboard the primary interface — everything reachable through paging keys, fuzzy search, and visual selection without leaving the home row.
@@ -41,7 +42,7 @@ Restart KOReader.
 
 ## What it does
 
-The plugin has five parts: key remap, command palette, word search, Visel and Menupage. The key bindings are below.
+The plugin has six parts: key remap, command palette, word search, Visel, Hilite and Menupage. The key bindings are below. They are taken from the code: global keys from the `BINDINGS` table in `keyremap.lua`, the rest from the `key_events` of each sub-controller (see *Where the keys are defined*). Letter keys assume a US-Colemak layout.
 
 ### Global (reader + file manager)
 
@@ -53,10 +54,23 @@ The plugin has five parts: key remap, command palette, word search, Visel and Me
 | **M** | Book map | | **U** | Bookmark list |
 | **B** | Toggle bookmark | | **S** | Toggle footer mode |
 | **P** | Back to previous link | | **H** | Reading history |
-| **+** / **-** | Font size up / down | | **O** | Command palette |
-| **D** | Word search | | **Space** | Visel — visual selection |
+| **Q** | Open the main menu (works over other menus too) | | **Z** | Open the config (bottom) menu |
+| **+** / **-** | Font size up / down | | **?** or **/** | Show the list of shortcuts |
+| **O** | Command palette | | **D** | Word search (reader only) |
+| **Space** | Visel — visual selection (reader only) | | **Print** / **F12** / **F22** | Screenshot |
 
-The built-in **H** crosshair selector (`StartHighlightIndicator`) is permanently disabled at load time.
+Global keys stand down while a menu, a dialog, a Keyreader overlay or a text field has the keyboard. The built-in **H** crosshair selector (`StartHighlightIndicator`) is permanently disabled at load time.
+
+### Command palette (after pressing O)
+
+| Key | Action |
+|---|---|
+| type | fuzzy-filter every entry of the upper menu |
+| **↑** / **↓** | move the selection |
+| **Enter** (or tap) | run the entry |
+| **Shift+Enter** | open the menu at that entry instead of running it |
+| **Tab** | add / remove the entry from favourites (shown first) |
+| **Esc** / **Back** | close |
 
 ### Word search (after pressing D)
 
@@ -74,18 +88,50 @@ The footer of the dialog shows the two actions.
 
 | Key | Action |
 |---|---|
-| **Space** | open / close visel overlay |
-| **F** | page-wide flash search (type to filter, pick by number) |
-| **→** / **←** | move selection |
-| **Shift+→** / **Shift+←** | extend / trim selection |
-| **W** | toggle word mode (within selected sentence) |
-| **X** | dictionary lookup |
+| **Space** | open / close the overlay |
+| **I** | page-wide flash search: type the first letters of a word, pick by number when several match (works without Space too) |
+| **→** / **←**, **Tab** / **Shift+Tab** | move the selection forward / backward |
+| **Shift+→** / **Shift+←**, or **T** / **A** | extend / trim the selection |
+| **↑** / **↓** | first sentence of the previous / next paragraph |
+| **W** | word mode (inside the selected sentence); **W** again goes back |
+| **F** | highlight the selection |
+| **D** | dictionary lookup |
 | **E** | AI explanation of the selection (sends only the selection; see *AI and privacy*) |
 | **V** | Vortuyo / Vortpaf vocabulary lookup |
-| **Y** | copy to clipboard |
-| **G** | highlight |
-| **Shift+G** | highlight + note |
-| **Esc** | cancel |
+| **C** or **Y** | copy to clipboard |
+| **N** | add a note (to the focused saved highlight, or highlight + note on the selection) |
+| **X** | delete the focused saved highlight (asks first); in word mode, delete the Vortpaf gloss of the word |
+| letters | with letter labels (default): jump to the labelled sentence |
+| digits | with letter labels: pick a saved highlight in the right margin (**0** leaves it); with number labels: jump to the sentence; in flash search: pick a match |
+| **Enter** | view the focused saved highlight, otherwise close |
+| **Esc** / **Back** | close (**Back** first deletes a typed flash letter) |
+
+In word mode typed letters flash-search the words of the sentence.
+
+### Hilite (Keyreader → Hilite → Select highlight)
+
+Hilite has no opening key: every free letter is taken by the global keys or by Visel. Open it from the menu; it numbers the saved highlights of the page in the right margin.
+
+| Key | Action |
+|---|---|
+| **→** / **←**, **Tab** / **Shift+Tab** | next / previous highlight (wraps) |
+| digits | jump to the highlight with that label (type it as drawn: 01, 02, …) |
+| **Enter** | view note, text excerpt and date |
+| **N** | edit the note |
+| **D** | delete the highlight (asks first) |
+| **Y** | copy its text |
+| **Space** / **Esc** / **Back** | close |
+
+### Menus (Menupage)
+
+| Key | Action |
+|---|---|
+| **.** / **,** | next / previous page of any menu, list or table of contents |
+| **A**–**Z** | move the focus (☞) to the row with that letter; **Enter** opens it |
+| **Tab** / **Shift+Tab** | next / previous tab of the main menu |
+| **Shift+Enter**, **←** / **→** (or hold) | expand / collapse the focused chapter in the table of contents |
+
+The letter hints, the chapter indicator in the table of contents and the file-list layout can be switched off in *Keyreader → Menu appearance*.
 
 ## AI and privacy
 
@@ -100,14 +146,27 @@ Nothing is sent to an AI service except through the two explicit AI actions, and
 
 ### How it works
 
-Five sub-controllers in one plugin entry, each independently install-able:
+Six sub-controllers in one plugin entry; each module is loaded through `safe_require`, and the reader-only ones (visel, hilite, wordsearch) are also created inside `pcall`, so a failure there does not stop the others:
 
 - **keyremap** — `InputContainer` registered in `ui.active_widgets` so global shortcuts reach the reader even when sub-menus are on top
 - **palette** — fuzzy `Menu` over the recursively walked upper-menu tree
 - **wordsearch** — fuzzy `Menu` over `paginmapo.collect_words(doc, screen_h)` results; Enter → `ui.dictionary`, Shift+Enter → AI with one sentence
 - **aictx** — pure-Lua module (no KOReader requires) that decides what an AI request may contain: sentence around a word, capped surrounding text, the prompt messages, the first-use notice; covered by `tests/`
 - **visel** — `controller.lua` (input) + `overlay.lua` (paint) + `shape.lua` (rect helpers); shapes its highlight boxes from CRengine xpointers via `paginmapo`
-- **menupage** — runtime patches `Menu` / `TouchMenu` / `MenuItem` / `TouchMenuItem` to add `.`/`,` paging and a `☞` focus manicule with a thicker underline on the active row
+- **hilite** — keyboard picker over the saved highlights of the page; the list logic (collecting, deleting, notes, counters) is shared with Visel's highlight focus in `hilitelist.lua`, the numbered labels in `digitpick.lua`
+- **menupage** — runtime patches `Menu` / `TouchMenu` / `MenuItem` / `TouchMenuItem` / `Button` / `ReaderToc` / CoverBrowser's list to add `.`/`,` paging, letter focus keys and a `☞` focus manicule on the active row; one patch function per class
+
+### Where the keys are defined
+
+The tables above are written by hand from the code. The source of truth is `keyremap.lua` (`BINDINGS` plus the `+`, `-`, `?` keys in `KeyRemap:init`) for global keys, and the `key_events` tables in `palette.lua`, `wordsearch.lua`, `visel/controller.lua` (with the letter actions in its `always_actions` table and flash handlers), `hilite.lua` and `menupage.lua`. When you change a binding, update this README too.
+
+### Tests
+
+The logic that does not need KOReader (fuzzy matching, digit picking, the highlight list, AI context, key stripping, menu patch loading with stand-ins, …) is covered by plain-Lua tests in `tests/`. Run them all from the repository root:
+
+```sh
+tests/run_all.sh
+```
 
 ### Integrations with other plugins
 
@@ -120,7 +179,7 @@ Only one overlay (visel, hilite, or kopad's selection) owns the screen at a time
 
 ### Bundled `paginmapo.lua`
 
-This plugin vendors `paginmapo.lua` (Ido for "page-map") — a 411-line CRengine helper that extracts visible words with screen positions and xpointer anchors. It is also used by the sibling plugins kopad, marjenoti, and the assistant. Each ships its own copy so they remain runtime-independent.
+This plugin vendors `paginmapo.lua` (Ido for "page-map") — a CRengine helper that extracts visible words with screen positions and xpointer anchors. It is also used by the sibling plugins kopad, marjenoti, and the assistant. Each ships its own copy so they remain runtime-independent.
 
 If you maintain a fork or copy and edit `paginmapo.lua` here, keep it identical to the upstream copies in those plugins.
 

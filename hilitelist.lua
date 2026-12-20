@@ -1,8 +1,9 @@
 --[[
 HiliteList — the logic shared by the two "act on a saved highlight" UIs
-(hilite.lua and the highlight focus of visel/overlay.lua): deleting a
-highlight and changing its note, with the AnnotationsModified bookkeeping
-KOReader expects.
+(hilite.lua and the highlight focus of visel/overlay.lua): collecting the
+on-page highlights, the details text, the note editor, deleting a highlight
+and changing its note, with the AnnotationsModified bookkeeping KOReader
+expects. Numbered labels / digit selection live in digitpick.lua.
 
 No KOReader requires at load time (the Event class is resolved lazily, or
 injected by tests), so tests/hilitelist_test.lua loads it under plain Lua.
@@ -129,22 +130,91 @@ function HiliteList.set_note(ui, ann, note, new_event)
     return true
 end
 
--- Wrap every key handler named in obj.key_events so that it stands down
--- (returns false) while `blocked(obj)` is true — used while a ConfirmBox sits
--- on top of an overlay, so keys that fall through the dialog don't also drive
--- the overlay underneath.
-function HiliteList.guard_handlers(obj, blocked)
-    if type(obj) ~= "table" or type(obj.key_events) ~= "table" then return end
-    for name in pairs(obj.key_events) do
-        local key = "on" .. name
-        local handler = obj[key]
-        if type(handler) == "function" then
-            obj[key] = function(self, ...)
-                if blocked(self) then return false end
-                return handler(self, ...)
+-- Collect the annotations whose screen boxes intersect the visible page.
+-- `get_boxes(ann)` returns the screen boxes of an annotation (it may raise;
+-- such annotations are skipped); `screen_h` is the screen height. Returns a
+-- list of { ann, boxes, sbox } sorted top-down, sbox being the topmost
+-- on-screen box (where the list label is drawn).
+function HiliteList.collect(anns, get_boxes, screen_h)
+    local items = {}
+    if type(anns) ~= "table" then return items end
+    for _, ann in ipairs(anns) do
+        if ann.pos0 and ann.pos1 then
+            local ok, boxes = pcall(get_boxes, ann)
+            if ok and boxes and #boxes > 0 then
+                local on_screen, min_y, sbox = false, math.huge, nil
+                for _, b in ipairs(boxes) do
+                    if b.y < screen_h and b.y + b.h > 0 then
+                        on_screen = true
+                        if b.y < min_y then min_y = b.y; sbox = b end
+                    end
+                end
+                if on_screen and sbox then
+                    table.insert(items, { ann = ann, boxes = boxes, sbox = sbox })
+                end
             end
         end
     end
+    table.sort(items, function(a, b) return a.sbox.y < b.sbox.y end)
+    return items
+end
+
+-- Remove `item` (by identity) from `items`. Returns true when it was there.
+function HiliteList.remove_item(items, item)
+    for i, it in ipairs(items) do
+        if it == item then table.remove(items, i); return true end
+    end
+    return false
+end
+
+-- Text of the "view highlight" info box: note, text excerpt (300 bytes),
+-- date added.
+function HiliteList.details_text(ann)
+    local parts = {}
+    if ann.note and ann.note ~= "" then
+        table.insert(parts, "Note: " .. ann.note)
+    end
+    local txt = ann.text or ""
+    if txt ~= "" then
+        local excerpt = txt:sub(1, 300)
+        table.insert(parts, "Text: " .. (#txt > 300 and excerpt .. "\xE2\x80\xA6" or excerpt))
+    end
+    if ann.datetime then table.insert(parts, "Added: " .. ann.datetime) end
+    return #parts > 0 and table.concat(parts, "\n\n") or "(no details)"
+end
+
+-- Open the "Edit note" dialog for `ann`; Save stores the note through
+-- HiliteList.set_note and then calls opts.on_saved(). KOReader widgets are
+-- required lazily; tests inject opts.UIManager / opts.InputDialog / opts.tr.
+function HiliteList.edit_note_dialog(ui, ann, opts)
+    opts = opts or {}
+    local UIManager   = opts.UIManager   or require("ui/uimanager")
+    local InputDialog = opts.InputDialog or require("ui/widget/inputdialog")
+    local tr          = opts.tr          or require("gettext")
+    local dlg
+    dlg = InputDialog:new{
+        title = tr("Edit note"),
+        input = ann.note or "",
+        buttons = {{
+            {
+                text     = tr("Cancel"),
+                id       = "close",
+                callback = function() UIManager:close(dlg) end,
+            },
+            {
+                text             = tr("Save"),
+                is_enter_default = true,
+                callback         = function()
+                    local note = dlg:getInputText()
+                    UIManager:close(dlg)
+                    HiliteList.set_note(ui, ann, note, opts.new_event)
+                    if opts.on_saved then opts.on_saved() end
+                end,
+            },
+        }},
+    }
+    UIManager:show(dlg)
+    return dlg
 end
 
 return HiliteList

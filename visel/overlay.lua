@@ -30,6 +30,13 @@ local DotsRect = require("visel.dotsrect")
 local FirstLetter = require("firstletter")
 local PageWords = require("pagewords")
 local BoxRefresh = require("boxrefresh")
+local SafeWrap = require("safewrap")
+local logger = require("logger")
+
+-- pcall results, passed through unchanged; a failure is logged with `where`.
+local function logged(where, ...)
+    return SafeWrap.logged(logger, "visel: " .. where, ...)
+end
 
 -- Flash search folds Latin diacritics to the base letter (typed "e" finds "é");
 -- Greek, Cyrillic, Arabic... match by the exact character (firstletter.lua).
@@ -121,20 +128,20 @@ function ViselOverlay:init()
     self.hl_cur     = 0      -- 0 = none focused
     -- RTL: reverse ↔ direction for right-to-left scripts
     local rtl_langs = { ar=true, he=true, fa=true, ur=true }
-    local ok_p, props = pcall(function() return self.ui.document:getProps() end)
+    local ok_p, props = logged("getProps", pcall(function() return self.ui.document:getProps() end))
     local lang_raw = (ok_p and props and props.language) or ""
     local lang_base = lang_raw:lower():match("^([a-z]+)") or ""
     self.is_rtl = rtl_langs[lang_base] or false
 
     local screen_h = Screen:getHeight()
-    local ok_w, words, truncated = pcall(PageWords.collect, WordSource, self.doc, screen_h)
+    local ok_w, words, truncated = logged("collect page words", pcall(PageWords.collect, WordSource, self.doc, screen_h))
     local raw_words = (ok_w and words) or {}
     self.raw_words = raw_words
     self.words_truncated = (ok_w and truncated) or false
     self:_text_input_start()
 
     if self.mode == "sent" then
-        local ok_s, sents = pcall(WordSource.collect_sentences_from_words, raw_words)
+        local ok_s, sents = logged("collect sentences", pcall(WordSource.collect_sentences_from_words, raw_words))
         self.items = (ok_s and sents) or {}
     else
         self.items = raw_words
@@ -146,11 +153,11 @@ function ViselOverlay:init()
         -- Complete first sentence if the page starts mid-sentence.
         self._first_complete = 1
         if self.mode == "sent" and #self.items > 0 and #raw_words > 0 then
-            local ok_clean, page_clean = pcall(
-                WordSource.page_starts_at_boundary, self.doc)
+            local ok_clean, page_clean = logged("page_starts_at_boundary", pcall(
+                WordSource.page_starts_at_boundary, self.doc))
             if ok_clean and not page_clean then
-                local ok_start, start_xp = pcall(
-                    WordSource.find_sentence_start, self.doc, raw_words[1].xp0)
+                local ok_start, start_xp = logged("find_sentence_start", pcall(
+                    WordSource.find_sentence_start, self.doc, raw_words[1].xp0))
                 if ok_start and start_xp then
                     self.items[1].xp0 = start_xp
                     self.items[1]._extends_before = true
@@ -178,8 +185,8 @@ function ViselOverlay:init()
                          or inter:find("\xDB\x94")  -- ۔
                          or inter:find("\n")
             if not has_end and lw.next_xp0 then
-                local ok, end_xp1 = pcall(
-                    WordSource.find_sentence_end, self.doc, lw.next_xp0, lw.xp0)
+                local ok, end_xp1 = logged("find_sentence_end", pcall(
+                    WordSource.find_sentence_end, self.doc, lw.next_xp0, lw.xp0))
                 if ok and end_xp1 then
                     self.items[#self.items].xp1 = end_xp1
                     self.items[#self.items]._extends_after = true
@@ -196,30 +203,17 @@ function ViselOverlay:init()
     end
 end
 
+-- Shared with hilite.lua (HiliteList.collect). Appends to self.hl_items,
+-- which callers reset first.
 function ViselOverlay:_collect_highlights()
     local anns = self.ui and self.ui.annotation and self.ui.annotation.annotations
     if not anns then return end
-    local sh = Screen:getHeight()
-    for _, ann in ipairs(anns) do
-        if ann.pos0 and ann.pos1 then
-            local ok, boxes = pcall(function()
-                return self.doc:getScreenBoxesFromPositions(ann.pos0, ann.pos1, true)
-            end)
-            if ok and boxes and #boxes > 0 then
-                local on_screen, min_y, sbox = false, math.huge, nil
-                for _, b in ipairs(boxes) do
-                    if b.y < sh and b.y + b.h > 0 then
-                        on_screen = true
-                        if b.y < min_y then min_y = b.y; sbox = b end
-                    end
-                end
-                if on_screen and sbox then
-                    table.insert(self.hl_items, { ann = ann, boxes = boxes, sbox = sbox })
-                end
-            end
-        end
+    local doc = self.doc
+    for _, item in ipairs(HiliteList.collect(anns, function(ann)
+        return doc:getScreenBoxesFromPositions(ann.pos0, ann.pos1, true)
+    end, Screen:getHeight())) do
+        table.insert(self.hl_items, item)
     end
-    table.sort(self.hl_items, function(a, b) return a.sbox.y < b.sbox.y end)
 end
 
 function ViselOverlay:_sync()
@@ -765,7 +759,7 @@ end
 
 function ViselOverlay:_ww_snap_first()
     local screen_h = Screen:getHeight()
-    local ok_w, words, truncated = pcall(PageWords.collect, WordSource, self.doc, screen_h)
+    local ok_w, words, truncated = logged("collect page words", pcall(PageWords.collect, WordSource, self.doc, screen_h))
     self.raw_words = (ok_w and words) or {}
     self.words_truncated = (ok_w and truncated) or false
     self.items     = {}
@@ -1052,9 +1046,9 @@ end
 function ViselOverlay:_extend_view()
     self.ui:handleEvent(Event:new("GotoViewRel", 1))
     local screen_h = Screen:getHeight()
-    local ok_w, words, truncated = pcall(PageWords.collect, WordSource, self.doc, screen_h)
+    local ok_w, words, truncated = logged("collect page words", pcall(PageWords.collect, WordSource, self.doc, screen_h))
     local raw        = (ok_w and words) or {}
-    local ok_s, sents = pcall(WordSource.collect_sentences_from_words, raw)
+    local ok_s, sents = logged("collect sentences", pcall(WordSource.collect_sentences_from_words, raw))
     local new_sents  = (ok_s and sents) or {}
     -- Append only sentences not already collected (deduplicate by xp0 string)
     local seen = {}
@@ -1069,7 +1063,7 @@ function ViselOverlay:_extend_view()
     -- labels) is stale.  Re-measure the kept sentences for the page shown now
     -- (those scrolled out lose their box, hence their label) and switch the
     -- word list and the margin highlights to the new page.
-    pcall(BoxRefresh.refresh, self.doc, self.items, screen_h)
+    logged("box refresh", pcall(BoxRefresh.refresh, self.doc, self.items, screen_h))
     if ok_w and #raw > 0 then
         self.raw_words = raw
         self.words_truncated = truncated or false
@@ -1430,7 +1424,7 @@ function ViselOverlay:_do_highlight_note()
     local rh = self.ui.highlight
     if not rh then self:_msg("highlight unavailable"); return end
     rh.selected_text = s
-    local ok, index = pcall(rh.saveHighlight, rh, true)
+    local ok, index = logged("saveHighlight", pcall(rh.saveHighlight, rh, true))
     rh.selected_text = nil
     if not ok or not index then self:_msg("highlight failed"); return end
     local ui = self.ui
@@ -1540,7 +1534,7 @@ function ViselOverlay:_cancel_vortuyo()
     if not token then return end
     local vortuyo = self.ui and self.ui.vortpaf
     if vortuyo and vortuyo.cancelLookup then
-        pcall(function() vortuyo:cancelLookup(token) end)
+        logged("cancelLookup", pcall(function() vortuyo:cancelLookup(token) end))
     end
 end
 
@@ -1569,9 +1563,9 @@ function ViselOverlay:_loading_anim_tick()
     -- previous output. Before the first paint the rectangle is unknown: fall
     -- back to the full refresh once.
     if self._loading_rect then
-        pcall(function() UIManager:setDirty("all", "fast", self._loading_rect) end)
+        logged("loading refresh", pcall(function() UIManager:setDirty("all", "fast", self._loading_rect) end))
     else
-        pcall(function() self:_refresh() end)
+        logged("loading refresh", pcall(function() self:_refresh() end))
     end
     -- One stable function, so it can be unscheduled when the overlay goes away.
     if not self._loading_anim_fn then
@@ -1622,7 +1616,7 @@ function ViselOverlay:_do_vortuyo()
         -- Falls back to the visible page through AiCtx.page_text, which stops
         -- at the last word that is fully on screen (a word straddling the page
         -- bottom has its end on the next page and can crash crengine natively).
-        local ok_a, AiCtx = pcall(require, "aictx")
+        local ok_a, AiCtx = logged("require aictx", pcall(require, "aictx"))
         if ok_a then
             context = AiCtx.context_text(self.doc, sent, self.raw_words, Screen:getHeight())
         end
@@ -1650,7 +1644,7 @@ function ViselOverlay:_do_vortuyo()
     -- a single failure must NOT crash the reader — the overlay stays open and
     -- the user can dismiss with Esc.
     self:_start_loading_anim()
-    pcall(function() self:_refresh() end)
+    logged("gloss refresh", pcall(function() self:_refresh() end))
     -- Per-lookup cancel/rollback record.  Escape calls _cancel_vortuyo,
     -- which flips token.cancelled and rolls back via vortuyo:cancelLookup.
     local token = GlossToken.begin(self, self:_sel_key())
@@ -1681,7 +1675,7 @@ function ViselOverlay:_do_vortuyo()
             -- task long after the overlay was dismissed; mutating a stale
             -- widget or calling _refresh on a closed UIManager must never
             -- bring down the reader.
-            pcall(on_answer, gloss)
+            logged("gloss answer", pcall(on_answer, gloss))
         end, xpointer, token, context)
     end)
     if not ok_call then
@@ -1749,7 +1743,7 @@ end
 
 -- Safety net for closes that bypass the controller (UIManager:close elsewhere).
 function ViselOverlay:onCloseWidget()
-    pcall(function() self:_will_dismiss() end)
+    logged("onCloseWidget dismiss", pcall(function() self:_will_dismiss() end))
     self:_text_input_stop()
 end
 
@@ -1760,18 +1754,18 @@ end
 -- devices nothing is started and nothing changes.
 function ViselOverlay:_text_input_start()
     if self._text_input_on then return end
-    pcall(function()
+    logged("startTextInput", pcall(function()
         if Device.isSDL and Device:isSDL() and Device.startTextInput then
             Device:startTextInput()
             self._text_input_on = true
         end
-    end)
+    end))
 end
 
 function ViselOverlay:_text_input_stop()
     if not self._text_input_on then return end
     self._text_input_on = false
-    pcall(function() Device:stopTextInput() end)
+    logged("stopTextInput", pcall(function() Device:stopTextInput() end))
 end
 
 -- AI on the selection. The selection is the subject of the question; no other
@@ -1827,51 +1821,16 @@ end
 function ViselOverlay:_do_hl_view()
     local item = self:_hl_item()
     if not item then return end
-    local ann, parts = item.ann, {}
-    if ann.note and ann.note ~= "" then
-        table.insert(parts, "Note: " .. ann.note)
-    end
-    local txt = ann.text or ""
-    if txt ~= "" then
-        local excerpt = txt:sub(1, 300)
-        table.insert(parts, "Text: " .. (txt:len() > 300 and excerpt .. "\xE2\x80\xA6" or excerpt))
-    end
-    if ann.datetime then table.insert(parts, "Added: " .. ann.datetime) end
-    UIManager:show(InfoMessage:new{
-        text = #parts > 0 and table.concat(parts, "\n\n") or "(no details)"
-    })
+    UIManager:show(InfoMessage:new{ text = HiliteList.details_text(item.ann) })
 end
 
 function ViselOverlay:_do_hl_note(controller)
     local item = self:_hl_item()
     if not item then return end
-    local ann, ui = item.ann, self.ui
-    local InputDialog = require("ui/widget/inputdialog")
-    local dlg
-    dlg = InputDialog:new{
-        title = _("Edit note"),
-        input = ann.note or "",
-        buttons = {{
-            {
-                text     = _("Cancel"),
-                id       = "close",
-                callback = function() UIManager:close(dlg) end,
-            },
-            {
-                text             = _("Save"),
-                is_enter_default = true,
-                callback         = function()
-                    local note = dlg:getInputText()
-                    UIManager:close(dlg)
-                    HiliteList.set_note(ui, ann, note, function(name, args)
-                        return Event:new(name, args)
-                    end)
-                    controller:_close_overlay()
-                end,
-            },
-        }},
-    }
-    UIManager:show(dlg)
+    HiliteList.edit_note_dialog(self.ui, item.ann, {
+        new_event = function(name, args) return Event:new(name, args) end,
+        on_saved  = function() controller:_close_overlay() end,
+    })
 end
 
 -- Delete the focused highlight after a confirmation (see HiliteList). While
@@ -1889,9 +1848,7 @@ function ViselOverlay:_do_hl_delete(controller)
             self:_refresh()
             return
         end
-        for i, it in ipairs(self.hl_items) do
-            if it == item then table.remove(self.hl_items, i); break end
-        end
+        HiliteList.remove_item(self.hl_items, item)
         self.hl_cur = 0
         self:_refresh()
     end

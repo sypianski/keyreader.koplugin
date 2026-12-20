@@ -536,6 +536,7 @@ function Visel:_note_jump()
     if not doc or not doc.compareXPointers then return true end
 
     local ok, targets = pcall(reg.get_targets, { ui = self.ui, doc = doc })
+    if not ok then logger.warn("visel: note_jump get_targets failed:", targets) end
     if not ok or type(targets) ~= "table" or #targets == 0 then
         -- Toggle is ON: consume N even when there is nothing to jump to.
         return true

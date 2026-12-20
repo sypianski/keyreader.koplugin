@@ -155,21 +155,63 @@ do
     assert(HL.confirm_text(plain, function(s) return "<" .. s .. ">" end) == "<Delete this highlight?>")
 end
 
--- 9. guard_handlers
+-- 9. collect: on-screen filter, topmost box, sort, failing get_boxes skipped
 do
-    local calls = {}
-    local obj = { key_events = { Foo = {}, Bar = {} }, blocked = false }
-    function obj:onFoo() table.insert(calls, "foo"); return true end
-    -- no onBar handler: must be skipped silently
-    HL.guard_handlers(obj, function(me) return me.blocked end)
-    assert(obj:onFoo() == true and #calls == 1)
-    obj.blocked = true
-    assert(obj:onFoo() == false and #calls == 1, "handler must stand down while blocked")
-    obj.blocked = false
-    assert(obj:onFoo() == true and #calls == 2)
-    assert(obj.onBar == nil)
-    HL.guard_handlers(nil, function() return true end)
-    HL.guard_handlers({}, function() return true end)
+    local a = { pos0 = 1, pos1 = 2, id = "a" }
+    local b = { pos0 = 3, pos1 = 4, id = "b" }
+    local off = { pos0 = 5, pos1 = 6, id = "off" }
+    local bad = { pos0 = 7, pos1 = 8, id = "bad" }
+    local nopos = { id = "nopos" }
+    local boxes = {
+        a   = { { x = 0, y = 500, w = 10, h = 20 }, { x = 0, y = 480, w = 10, h = 20 } },
+        b   = { { x = 0, y = 100, w = 10, h = 20 } },
+        off = { { x = 0, y = 2000, w = 10, h = 20 } },
+    }
+    local items = HL.collect({ a, b, off, bad, nopos }, function(ann)
+        if ann.id == "bad" then error("no boxes") end
+        return boxes[ann.id]
+    end, 1000)
+    assert(#items == 2)
+    assert(items[1].ann == b and items[2].ann == a, "sorted top-down")
+    assert(items[2].sbox.y == 480, "topmost on-screen box is the label anchor")
+    assert(#HL.collect(nil, function() end, 1000) == 0)
+end
+
+-- 10. remove_item / details_text
+do
+    local x, y = {}, {}
+    local list = { x, y }
+    assert(HL.remove_item(list, x) == true and #list == 1 and list[1] == y)
+    assert(HL.remove_item(list, x) == false and #list == 1)
+    assert(HL.details_text({}) == "(no details)")
+    local t = HL.details_text({ note = "n", text = string.rep("z", 400), datetime = "d" })
+    assert(t:find("^Note: n\n\nText: z+\xE2\x80\xA6\n\nAdded: d$"), t)
+    assert(HL.details_text({ text = "short" }) == "Text: short")
+end
+
+-- 11. edit_note_dialog with injected widgets: Save stores the note, emits the
+-- event and calls on_saved; Cancel changes nothing.
+do
+    local shown, closed = {}, 0
+    local UIM = { show = function(_, d) table.insert(shown, d) end,
+                  close = function() closed = closed + 1 end }
+    local ID = { new = function(_, o) o.getInputText = function() return o._typed end; return o end }
+    local ann = { text = "t" }
+    local anns = { ann }
+    local ui = make_ui(anns, false)
+    local saved = 0
+    local dlg = HL.edit_note_dialog(ui, ann, {
+        UIManager = UIM, InputDialog = ID, tr = function(x) return x end,
+        new_event = new_event, on_saved = function() saved = saved + 1 end,
+    })
+    assert(shown[1] == dlg and dlg.title == "Edit note" and dlg.input == "")
+    local cancel, save = dlg.buttons[1][1], dlg.buttons[1][2]
+    cancel.callback()
+    assert(closed == 1 and ann.note == nil and saved == 0 and #ui.events == 0)
+    dlg._typed = "hello"
+    save.callback()
+    assert(closed == 2 and ann.note == "hello" and saved == 1)
+    assert(#ui.events == 1 and ui.events[1].args.nb_notes_added == 1)
 end
 
 print("hilitelist_test: ok")

@@ -371,14 +371,65 @@ local function patch_touchmenuitem_class(item)
 end
 
 ----------------------------------------------------------------------
--- Install hooks.
+-- Install hooks: one function per patched class (or module), each
+-- idempotent through its own flag. M.install() applies them in a fixed
+-- order: Menu, TouchMenu, FrameContainer, Button, ReaderToc, ListMenu.
 ----------------------------------------------------------------------
-local M = {}
-local installed = false
 
-function M.install()
-    if installed then return end
-    installed = true
+-- Walk item_group → set _kr_focused on the MenuItem whose entry
+-- matches `target_entry`, clear it on everyone else, sync
+-- FocusManager.selected to that row, redraw. Deferred via
+-- nextTick so it runs AFTER the Focus/Unfocus cascade that
+-- updateItems → updatePageInfo fires reaches its end (the cascade
+-- always lands FocusManager on row 1 of the visible page).
+local function kr_refocus_on_entry(menu, target_entry)
+    if not (target_entry and menu) then return end
+    local UIManager = require("ui/uimanager")
+    UIManager:nextTick(function()
+        if not (menu.item_group and menu.layout and menu.selected) then
+            return
+        end
+        local target_mi
+        for _, mi in ipairs(menu.item_group) do
+            mi._kr_focused = false
+            if mi.entry == target_entry then target_mi = mi end
+        end
+        if not target_mi then return end
+        target_mi._kr_focused = true
+        for y = 1, #menu.layout do
+            local row = menu.layout[y]
+            for x = 1, #row do
+                if row[x] == target_mi then
+                    menu.selected.x = x
+                    menu.selected.y = y
+                    UIManager:setDirty(menu.show_parent or menu, "ui")
+                    return
+                end
+            end
+        end
+    end)
+end
+
+-- Toggle the focused row's collapse state and keep the manicule
+-- on the same chapter afterwards. Upstream's expandToc /
+-- collapseToc end with switchItemTable(-1) → updateItems(1)
+-- which slams focus back to row 1 of the page; kr_refocus_on_entry
+-- nudges it back to where it was.
+local function kr_toggle_focused_state(menu)
+    local focused = menu:getFocusItem()
+    local entry = focused and focused.entry
+    if not (entry and entry.state and type(entry.state.callback) == "function") then
+        return false
+    end
+    entry.state.callback(entry.index or focused.idx)
+    kr_refocus_on_entry(menu, entry)
+    return true
+end
+
+local menu_patched = false
+local function patch_menu()
+    if menu_patched then return end
+    menu_patched = true
 
     ------------------------------------------------------------------
     -- Menu: . / , page keys + shortcut-icon factory + lazy MenuItem.
@@ -405,62 +456,6 @@ function M.install()
             return orig_get_shortcut_icon(self, dimen, key, style)
         end
         return build_shortcut_box(dimen, key)
-    end
-
-    -- Upstream onSelectByShortCut opens the matching row immediately.
-    -- We want shortcut keys to be a focus jump only — the user can
-    -- then verify the highlight and confirm with Enter (FocusManager
-    -- maps Enter → Press → sendTapEventToFocusedWidget). FORCED_FOCUS
-    -- ensures the Unfocus/Focus event pair fires even on non-DPad
-    -- devices, so the manicule visibly moves.
-    -- Walk item_group → set _kr_focused on the MenuItem whose entry
-    -- matches `target_entry`, clear it on everyone else, sync
-    -- FocusManager.selected to that row, redraw. Deferred via
-    -- nextTick so it runs AFTER the Focus/Unfocus cascade that
-    -- updateItems → updatePageInfo fires reaches its end (the cascade
-    -- always lands FocusManager on row 1 of the visible page).
-    local function kr_refocus_on_entry(menu, target_entry)
-        if not (target_entry and menu) then return end
-        local UIManager = require("ui/uimanager")
-        UIManager:nextTick(function()
-            if not (menu.item_group and menu.layout and menu.selected) then
-                return
-            end
-            local target_mi
-            for _, mi in ipairs(menu.item_group) do
-                mi._kr_focused = false
-                if mi.entry == target_entry then target_mi = mi end
-            end
-            if not target_mi then return end
-            target_mi._kr_focused = true
-            for y = 1, #menu.layout do
-                local row = menu.layout[y]
-                for x = 1, #row do
-                    if row[x] == target_mi then
-                        menu.selected.x = x
-                        menu.selected.y = y
-                        UIManager:setDirty(menu.show_parent or menu, "ui")
-                        return
-                    end
-                end
-            end
-        end)
-    end
-
-    -- Toggle the focused row's collapse state and keep the manicule
-    -- on the same chapter afterwards. Upstream's expandToc /
-    -- collapseToc end with switchItemTable(-1) → updateItems(1)
-    -- which slams focus back to row 1 of the page; kr_refocus_on_entry
-    -- nudges it back to where it was.
-    local function kr_toggle_focused_state(menu)
-        local focused = menu:getFocusItem()
-        local entry = focused and focused.entry
-        if not (entry and entry.state and type(entry.state.callback) == "function") then
-            return false
-        end
-        entry.state.callback(entry.index or focused.idx)
-        kr_refocus_on_entry(menu, entry)
-        return true
     end
 
     -- Shift+Press / Hold / Left|Right should toggle the focused row's
@@ -511,6 +506,12 @@ function M.install()
         return FocusManager.onFocusMove(self, args, ...)
     end
 
+    -- Upstream onSelectByShortCut opens the matching row immediately.
+    -- We want shortcut keys to be a focus jump only — the user can
+    -- then verify the highlight and confirm with Enter (FocusManager
+    -- maps Enter → Press → sendTapEventToFocusedWidget). FORCED_FOCUS
+    -- ensures the Unfocus/Focus event pair fires even on non-DPad
+    -- devices, so the manicule visibly moves.
     Menu.onSelectByShortCut = function(self, _, keyevent)
         -- Letter shortcuts off: do not consume the key (no invisible jumps).
         if not MenuOpts.enabled("letter_hints") then return false end
@@ -581,6 +582,13 @@ function M.install()
         end
         return r
     end
+end
+
+local touchmenu_patched = false
+local function patch_touchmenu()
+    if touchmenu_patched then return end
+    touchmenu_patched = true
+    local Menu = require("ui/widget/menu")
 
     ------------------------------------------------------------------
     -- TouchMenu: . / , page keys + lazy TouchMenuItem hook.
@@ -757,19 +765,13 @@ function M.install()
         end
         return r
     end
+end
 
-    ------------------------------------------------------------------
-    -- Button: shrink ToC collapse/expand arrows.
-    ------------------------------------------------------------------
-    -- ReaderToc creates these with icon_width/icon_height = icon_size
-    -- and a button frame width = icon_size * 2. icon_size itself is
-    -- Screen:getHeight() / items_per_page * 2/5 — already chunky on
-    -- the Pi's portrait display. Halve both the icon and the frame.
-    --
-    -- Idempotency: we plant `_kr_shrunk = true` on the prototype after
-    -- the first shrink. Cloned `expand_button:new{}` instances inherit
-    -- the flag (and the already-halved dimensions) via the metatable,
-    -- so the body skips on subsequent inits without re-shrinking.
+local framecontainer_patched = false
+local function patch_framecontainer()
+    if framecontainer_patched then return end
+    framecontainer_patched = true
+
     -- FrameContainer paint-time hardening: if any frame is tagged
     -- with `_kr_no_decoration`, zero out the visible decoration
     -- fields before the upstream paintTo runs. Other plugins (notably
@@ -787,7 +789,25 @@ function M.install()
         end
         return orig_frame_paint(self, bb, x, y)
     end
+end
 
+local button_patched = false
+local function patch_button()
+    if button_patched then return end
+    button_patched = true
+
+    ------------------------------------------------------------------
+    -- Button: shrink ToC collapse/expand arrows.
+    ------------------------------------------------------------------
+    -- ReaderToc creates these with icon_width/icon_height = icon_size
+    -- and a button frame width = icon_size * 2. icon_size itself is
+    -- Screen:getHeight() / items_per_page * 2/5 — already chunky on
+    -- the Pi's portrait display. Halve both the icon and the frame.
+    --
+    -- Idempotency: we plant `_kr_shrunk = true` on the prototype after
+    -- the first shrink. Cloned `expand_button:new{}` instances inherit
+    -- the flag (and the already-halved dimensions) via the metatable,
+    -- so the body skips on subsequent inits without re-shrinking.
     local Button = require("ui/widget/button")
     -- Just the bare triangle: icon at 45% of upstream icon_size, no
     -- padding, no surrounding margin. The button frame's width equals
@@ -894,6 +914,12 @@ function M.install()
         end
         return r
     end
+end
+
+local readertoc_patched = false
+local function patch_readertoc()
+    if readertoc_patched then return end
+    readertoc_patched = true
 
     ------------------------------------------------------------------
     -- ReaderToc: add the Chapter-indicator setting and apply it.
@@ -1042,6 +1068,12 @@ function M.install()
         end
         return r
     end
+end
+
+local listmenu_patched = false
+local function patch_listmenu()
+    if listmenu_patched then return end
+    listmenu_patched = true
 
     ------------------------------------------------------------------
     -- CoverBrowser ListMenuItem — left gutter for shortcut + manicule.
@@ -1376,6 +1408,21 @@ function M.install()
             return r
         end
     end
+end
+
+local M = {}
+local installed = false
+
+function M.install()
+    if installed then return end
+    installed = true
+
+    patch_menu()
+    patch_touchmenu()
+    patch_framecontainer()
+    patch_button()
+    patch_readertoc()
+    patch_listmenu()
 
     logger.info("menupage: install() ran")
 end

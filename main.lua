@@ -146,7 +146,10 @@ function Keyreader:onReaderReady()
     local view = self.ui and self.ui.view
     if not view or view._smooth_highlights_patched then return end
     local ok_shape, shape = pcall(require, "visel.shape")
-    if not ok_shape then return end
+    if not ok_shape then
+        logger.warn("keyreader: saved-highlight style off, visel.shape failed to load:", shape)
+        return
+    end
     view._smooth_highlights_patched = true
 
     local self_kr   = self

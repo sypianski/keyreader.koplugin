@@ -44,6 +44,8 @@ local WordSource = require("paginmapo")
 local Pluginaro  = require("pluginaro")
 local AiCtx      = require("aictx")
 local AiSettings = require("aisettings")
+local Fuzzy      = require("fuzzy")
+local logger     = require("logger")
 
 local SELECTED_PREFIX   = "▶ "
 local UNSELECTED_PREFIX = "  "
@@ -85,44 +87,10 @@ local function word_hint(w)
 end
 
 ----------------------------------------------------------------------
--- Fuzzy scoring  (same algorithm as palette.lua)
+-- Fuzzy scoring: fuzzy.lua (shared with palette.lua, tests/fuzzy_test.lua)
 ----------------------------------------------------------------------
 
-local function score_subseq(q, target)
-    local ti, qi = 1, 1
-    local tl, ql = #target, #q
-    local first, last = nil, 0
-    local consecutive, score = 0, 0
-    while qi <= ql and ti <= tl do
-        if target:byte(ti) == q:byte(qi) then
-            if not first then first = ti end
-            if ti == last + 1 then
-                consecutive = consecutive + 1
-                score = score + 4 + consecutive
-            else
-                consecutive = 1
-                score = score + 1
-            end
-            last = ti
-            qi = qi + 1
-        end
-        ti = ti + 1
-    end
-    if qi <= ql then return 0 end
-    if first == 1 then score = score + 8 end
-    score = score - (last - first - ql + 1)
-    return math.max(score, 1)
-end
-
-local function score_word(q_lc, word_lc)
-    if q_lc == ""      then return 1 end
-    if word_lc == q_lc then return 2000 end
-    local s = word_lc:find(q_lc, 1, true)
-    if s then
-        return (s == 1 and 1500 or (1000 - math.min(s, 800))) + #q_lc * 10
-    end
-    return score_subseq(q_lc, word_lc)
-end
+local score_word = Fuzzy.word
 
 ----------------------------------------------------------------------
 -- Word collection
@@ -130,6 +98,7 @@ end
 
 local function collect_screen_words(doc, screen_h)
     local ok, raw = pcall(WordSource.collect_words, doc, screen_h)
+    if not ok then logger.warn("wordsearch: collect_words failed:", raw) end
     if not ok or not raw then return {} end
 
     local seen, out = {}, {}
@@ -414,7 +383,10 @@ function WordSearchWidget:_lookup_ai(w)
         if not doc or doc.info.has_pages then return nil end
         local sh = Screen:getHeight()
         local ok_raw, raw = pcall(WordSource.collect_words, doc, sh)
-        if not ok_raw then return nil end
+        if not ok_raw then
+            logger.warn("wordsearch: collect_words for AI context failed:", raw)
+            return nil
+        end
         return AiCtx.page_text(doc, raw, sh)
     end
 
@@ -487,7 +459,10 @@ end
 function WordSearch:shutdown()
     local w = self._widget
     self._widget = nil
-    if w then pcall(UIManager.close, UIManager, w) end
+    if w then
+        local ok, err = pcall(UIManager.close, UIManager, w)
+        if not ok then logger.warn("wordsearch: close failed:", err) end
+    end
 end
 
 function WordSearch:getMenuItems()

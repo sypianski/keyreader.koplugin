@@ -64,4 +64,17 @@ do
     assert(obj.nope == nil)
 end
 
+-- logged: results pass through, the error is logged once with the place
+do
+    local SW = require("safewrap")
+    local lines = {}
+    local log = { warn = function(m) table.insert(lines, m) end }
+    local ok, a, b = SW.logged(log, "here", pcall(function() return 1, 2 end))
+    assert(ok == true and a == 1 and b == 2 and #lines == 0)
+    local ok2, err = SW.logged(log, "there", pcall(function() error("boom", 0) end))
+    assert(ok2 == false and err == "boom")
+    assert(#lines == 1 and lines[1]:find("there failed: boom", 1, true), lines[1])
+    assert(SW.logged(nil, "x", false, "e") == false)   -- no logger: tolerated
+end
+
 print("safewrap_test: ok")
