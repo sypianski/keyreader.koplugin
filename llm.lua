@@ -172,11 +172,20 @@ function LLM.show_result(ui, title, text)
     })
 end
 
+-- User-facing text for a failed own-transport request.
+local function T_failed(err)
+    return _("AI request failed:") .. " " .. tostring(err or _("unknown error"))
+end
+
 -- Query `messages`, showing the answer. Backend order:
 --   1. our own transport (LLM.query) when llm_config.lua is present;
---   2. assistant.koplugin's querier as fallback — used both when our transport
---      is unconfigured AND when it fails at runtime (bad key, API down, …).
--- When neither is available, shows opts.err_msg (default "AI not available").
+--   2. assistant.koplugin's querier when our transport is NOT configured.
+-- When the configured own transport fails (bad key, limit, timeout, HTTP
+-- error), the user is told why. The same question (with the same book text) is
+-- sent to assistant.koplugin — a different, separately configured provider —
+-- only with explicit consent: `fallback_to_assistant = true` in llm_config.lua,
+-- or the "Ask Assistant" button on the error dialog (TASK-17).
+-- When no backend is available, shows opts.err_msg (default "AI not available").
 -- opts:
 --   title      (string)      result + loading title (default "AI")
 --   format(t)  -> string      transform applied to the answer before display
@@ -188,13 +197,18 @@ function LLM.ask(ui, messages, opts)
     local format = opts.format or function(t) return t end
     local NetworkMgr = require("ui/network/manager")
 
-    -- Assistant fallback (streaming querier → needs Trapper:wrap). Returns false
-    -- when assistant.koplugin is absent so the caller can report no-backend.
-    local function assistant_fallback()
+    local function assistant_available()
         local assistant = ui and ui.assistant
         if not assistant or not assistant.querier then return false end
-        local ok_v, ChatGPTViewer = pcall(require, "assistant_viewer")
-        if not ok_v then return false end
+        return (pcall(require, "assistant_viewer"))
+    end
+
+    -- Assistant path (streaming querier → needs Trapper:wrap). Returns false
+    -- when assistant.koplugin is absent so the caller can report no-backend.
+    local function assistant_fallback()
+        if not assistant_available() then return false end
+        local assistant = ui.assistant
+        local ChatGPTViewer = require("assistant_viewer")
         local Trapper = require("ui/trapper")
         NetworkMgr:runWhenOnline(function()
             Trapper:wrap(function()
@@ -214,6 +228,30 @@ function LLM.ask(ui, messages, opts)
         })
     end
 
+    -- The configured own transport failed: say why; go to assistant only
+    -- with consent (setting or button).
+    local function own_failed(err)
+        logger.warn("llm.ask: own transport failed:", err)
+        local cfg = LLM.config() or {}
+        local reason = T_failed(err)
+        if not assistant_available() then
+            UIManager:show(InfoMessage:new{ text = reason })
+            return
+        end
+        if cfg.fallback_to_assistant == true then
+            logger.info("llm.ask: fallback_to_assistant set, asking assistant.koplugin")
+            assistant_fallback()
+            return
+        end
+        local ConfirmBox = require("ui/widget/confirmbox")
+        UIManager:show(ConfirmBox:new{
+            text = reason .. "\n\n"
+                .. _("Send the same question through the Assistant plugin? It uses its own provider and model."),
+            ok_text = _("Ask Assistant"),
+            ok_callback = function() assistant_fallback() end,
+        })
+    end
+
     if LLM.available() then
         NetworkMgr:runWhenOnline(function()
             -- Static "Looking up…" hint; force a repaint since LLM.query blocks.
@@ -222,12 +260,7 @@ function LLM.ask(ui, messages, opts)
             UIManager:forceRePaint()
             local ret, err = LLM.query(messages, { title = title })
             UIManager:close(info)
-            if err then
-                -- Our transport failed → try assistant before giving up.
-                logger.warn("llm.ask: own transport failed, trying assistant:", err)
-                if not assistant_fallback() then no_backend() end
-                return
-            end
+            if err then return own_failed(err) end
             LLM.show_result(ui, title, format(ret or ""))
         end)
         return
